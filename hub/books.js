@@ -1,0 +1,1874 @@
+/* BYC Hub: Books section (B1). Chart of accounts and journal per entity, practice-entity creation, the manager's New entry form (B2) and the Stress test tab (stress.js).
+   Plain script, no build step. See docs/llc-books.md section 4 and docs/hub.md section 3.
+   Uses the hub shell hooks (hubOnSession / hubOnSignOut / hubOnRoute / hubClient) and the HubUI kit.
+   C1 adds Statements (trial balance, balance sheet, operations) from the account_balances rpc, for every entity member.
+   Every read goes through RLS with the signed-in user's session. Writes: create_entity(kind 'practice') and post_entry (manual entries, managers). */
+(function () {
+  'use strict';
+  var KEY = 'hub.books.entity';
+  var TYPES = ['asset', 'liability', 'equity', 'income', 'expense'];
+  var DISCLAIMER = 'Unaudited, prepared by management for members’ internal use. Not tax, legal or investment advice.';
+  var POST_ONLY = 'Only the entity\'s managers can post entries.';
+  var MEMBER_SUBS = { capital: 1, distributions: 1, allocated: 1 };
+  var SEGMENTS = ['treasury', 'robotaxi', 'brand', 'admin'];
+  var BASES = ['both', 'book_only', 'tax_only'];
+  var MANAGERS_ONLY = 'The journal is visible to the entity’s managers.';
+  // Journal first (managers: that is where entries are made, in the "New entry" panel); members who cannot read the journal start on Statements.
+  var TABS = [
+    { id: 'journal', label: 'Journal' }, { id: 'statements', label: 'Statements' }, { id: 'accounts', label: 'Accounts' },
+    { id: 'treasury', label: 'Treasury' },
+    { id: 'marks', label: 'Marks', mgr: true },
+    { id: 'lots', label: 'Lots', mgr: true },
+    { id: 'stress', label: 'Stress test' },
+    { id: 'close', label: 'Close', mgr: true }
+  ];
+  var ACCT_SUBTYPES = { equity: ['capital', 'distributions', 'allocated', 'unallocated'] };
+  var ASSETS = ['BTC', 'MSTR', 'STRC'];
+
+
+  /* Design pass 3: feature CSS that sits on top of the shared kit (tokens only). Loaded with this file so index.html stays untouched. */
+  var BOOKS_CSS = [
+    'section[data-route="books"] .books-title{margin:0 auto 0 0;flex:1 1 auto;align-self:center;font-size:20px;line-height:1.2;font-weight:700;color:var(--text)}',
+    'section[data-route="books"] .books-head{justify-content:space-between;margin:0 0 16px;align-items:flex-end}',
+    'section[data-route="books"] .hub-tabs{gap:4px;margin:0 0 16px}',
+    'section[data-route="books"] .books-view{gap:16px}',
+    'section[data-route="books"] .books-bar.hub-toolbar{margin:0}',
+    'section[data-route="books"] .books-hint{margin:0;font-size:12px;color:var(--dim)}',
+    'section[data-route="books"] .books-detail h3{font-size:14px;font-weight:600;margin:16px 0 8px}',
+    'section[data-route="books"] .books-detail:empty{display:none}',
+    'section[data-route="books"] .hub-table tr.drill:focus-visible{outline-color:var(--blue);outline-offset:-2px}',
+    'section[data-route="books"] .books-st .st-header{margin:0}',
+    'section[data-route="books"] .books-st .st-header{display:flex;flex-direction:column}',
+    'section[data-route="books"] .books-st .st-header h3{order:2;font-size:13px;font-weight:400;color:var(--muted);margin:2px 0 0}',
+    'section[data-route="books"] .books-st .st-header .st-title{order:1;font-size:20px;line-height:1.2;font-weight:700;color:var(--text);margin:0}',
+    'section[data-route="books"] .books-st .st-header .st-asof{order:3;font-size:12px;color:var(--dim);margin:2px 0 0}',
+    'section[data-route="books"] .st-results{display:flex;flex-direction:column;gap:16px}',
+    'section[data-route="books"] .books-st .st-hero{display:flex;flex-direction:column;gap:2px;margin:0}',
+    'section[data-route="books"] .books-st .st-hero span{font-size:12px;color:var(--muted)}',
+    'section[data-route="books"] .books-st .st-hero b{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:28px;line-height:1.2;font-weight:700;color:var(--text);letter-spacing:-.01em}',
+    'section[data-route="books"] .books-st .st-hero b.neg{color:var(--text)}',
+    'section[data-route="books"] .books-st .st-hero em{font-style:normal;font-size:12px;color:var(--green)}',
+    'section[data-route="books"] .books-st .st-hero em.off{color:var(--red)}',
+    'section[data-route="books"] .books-st .st-compare{min-height:38px;align-self:flex-end}',
+    'section[data-route="books"] .books-st .st-compare input{width:18px;height:18px}',
+    'section[data-route="books"] .books-st .hub-table td.num{font-variant-numeric:tabular-nums}',
+    'section[data-route="books"] .books-line{background:var(--panel);gap:12px 8px}',
+    'section[data-route="books"] .books-lineno::before{content:"Line "}',
+    'section[data-route="books"] .books-lineno{font-weight:600;color:var(--muted)}',
+    'section[data-route="books"] .books-entry .hub-field input.num,section[data-route="books"] .books-line input[name="debit"],section[data-route="books"] .books-line input[name="credit"]{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}',
+    'section[data-route="books"] .books-totals{display:flex;flex-wrap:wrap;gap:4px 16px;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);font-variant-numeric:tabular-nums}',
+    'section[data-route="books"] .books-totals::before{content:"Not balanced";font-family:Inter,system-ui,sans-serif;font-weight:600;color:var(--muted);flex:0 0 auto}',
+    'section[data-route="books"] .books-totals.bal::before{content:"Balanced";color:var(--green)}',
+    'section[data-route="books"] .books-totals.off::before{content:"Out of balance";color:var(--red)}',
+    'section[data-route="books"] .books-msgs{color:var(--muted);border-left-color:var(--line)}',
+    'section[data-route="books"] .books-entry.touched .books-msgs{color:var(--red);border-left-color:var(--red-deep)}',
+    'section[data-route="books"] .books-entry>.hub-btn.primary{align-self:flex-end;min-width:140px}',
+    'section[data-route="books"] .books-ok{color:var(--green)}',
+    'section[data-route="books"] .books-why{margin:0;font-size:13px;font-weight:600;color:var(--muted)}',
+    'section[data-route="books"] .books-entry.touched .books-why{color:var(--red)}',
+    'section[data-route="books"] .books-entry>.hub-btn.primary.blocked{opacity:.6}',
+    'section[data-route="books"] .books-entry>.hub-btn.primary.blocked:hover{opacity:.8}',
+    'section[data-route="books"] .books-st .hub-toolbar>.hub-export{margin:0 0 0 auto}',
+    'section[data-route="books"] .books-st .hub-toolbar{margin:0}section[data-route="books"] .books-st .books-err{flex-basis:auto}',
+    'section[data-route="books"] .books-head{justify-content:flex-start;gap:12px}',
+    'section[data-route="books"] .books-newent{margin-left:auto}',
+    'section[data-route="books"] .books-jtop{justify-content:space-between;align-items:flex-end;margin:0}',
+    'section[data-route="books"] .books-newbtn{margin-left:auto}',
+    'section[data-route="books"] .books-bar-right{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-left:auto}',
+    'section[data-route="books"] .books-panel{padding:20px;border:1px solid var(--line);border-radius:var(--r-card,16px);background:var(--panel)}',
+    'section[data-route="books"] .books-panel[hidden]{display:none}',
+    'section[data-route="books"] .books-panel>h3{margin:0 0 16px;font-size:17px;line-height:1.2;font-weight:600;letter-spacing:-.012em}',
+    'section[data-route="books"] .books-acctform{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}',
+    'section[data-route="books"] .books-acctform .hub-field{flex:1 1 170px;min-width:0}',
+    'section[data-route="books"] .books-acctform input,section[data-route="books"] .books-acctform select{width:100%;box-sizing:border-box}',
+    'section[data-route="books"] .books-subwrap{display:block;min-width:0}',
+    'section[data-route="books"] .books-detail .books-note{margin:0 0 12px}',
+    'section[data-route="books"] .books-meta{display:flex;flex-direction:column;gap:4px;margin:0 0 12px;font-size:13px;color:var(--muted)}',
+    'section[data-route="books"] .books-meta p{margin:0;overflow-wrap:anywhere}',
+    'section[data-route="books"] .books-links{display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin:0 0 12px}',
+    'section[data-route="books"] .books-link{height:auto;min-height:36px;text-align:left;white-space:normal;padding-top:6px;padding-bottom:6px;max-width:100%}',
+    'section[data-route="books"] .books-reverse{margin:16px 0 0}',
+    'section[data-route="books"] .books-revform{display:flex;flex-direction:column;gap:12px;margin-top:12px;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--panel);max-width:480px}',
+    'section[data-route="books"] .books-revform[hidden]{display:none}',
+    'section[data-route="books"] .books-revform .hub-field,section[data-route="books"] .books-revform input{width:100%;box-sizing:border-box}',
+    'section[data-route="books"] .books-revacts{display:flex;flex-wrap:wrap;gap:8px}',
+    'section[data-route="books"] .tr-hero{display:flex;flex-direction:column;gap:2px;margin:0}',
+    'section[data-route="books"] .tr-hero span{font-size:12px;color:var(--muted)}',
+    'section[data-route="books"] .tr-hero b{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:28px;line-height:1.2;font-weight:700;color:var(--text);letter-spacing:-.01em}',
+    'section[data-route="books"] .tr-hero em{font-style:normal;font-size:12px;color:var(--dim)}',
+    'section[data-route="books"] .tr-hero em.warn{color:var(--muted)}',
+    'section[data-route="books"] .books-view .hub-table td.up{color:var(--green)}',
+    'section[data-route="books"] .books-view .hub-table td.dn{color:var(--red)}',
+    'section[data-route="books"] .books-view .hub-table tr.tr-total td{font-weight:600;border-top:1px solid var(--line)}',
+    'section[data-route="books"] .books-banner{margin:0 0 16px;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);font-size:13px;color:var(--muted)}',
+    'section[data-route="books"] .books-locked{margin:0;font-size:13px;color:var(--red)}',
+    'section[data-route="books"] .books-locked[hidden]{display:none}',
+    'section[data-route="books"] .cl-wrap{display:flex;flex-direction:column;gap:16px}',
+    'section[data-route="books"] .cl-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}',
+    'section[data-route="books"] .cl-item{display:flex;gap:12px;align-items:flex-start;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel);font-size:13px}',
+    'section[data-route="books"] .cl-mark{flex:0 0 auto;font-weight:700;color:var(--green)}',
+    'section[data-route="books"] .cl-item.bad .cl-mark{color:var(--red)}',
+    'section[data-route="books"] .cl-text{min-width:0;overflow-wrap:anywhere}',
+    'section[data-route="books"] .cl-actions{display:flex;flex-direction:column;gap:8px;align-items:flex-start}',
+    'section[data-route="books"] .cl-confirm{display:flex;flex-direction:column;gap:12px;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--panel);max-width:480px}',
+    'section[data-route="books"] .cl-confirm[hidden]{display:none}',
+    'section[data-route="books"] .cl-wrap .hub-btn{min-height:44px}',
+    '@media (max-width:640px){section[data-route="books"] .cl-actions{align-items:stretch}section[data-route="books"] .cl-actions .hub-btn{align-self:stretch}}',
+    'section[data-route="books"] .lt-wrap{display:flex;flex-direction:column;gap:16px}',
+    'section[data-route="books"] .lt-sec{display:flex;flex-direction:column;gap:8px;min-width:0}',
+    'section[data-route="books"] .lt-sec h3{margin:0;font-size:14px;font-weight:600}',
+    'section[data-route="books"] .lt-head{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;justify-content:space-between}',
+    'section[data-route="books"] .lt-head .hub-export{margin:0}',
+    'section[data-route="books"] .lt-sum{display:flex;flex-wrap:wrap;gap:8px 32px}',
+    'section[data-route="books"] .lt-sum>div{display:flex;flex-direction:column;gap:2px}',
+    'section[data-route="books"] .lt-sum span{font-size:12px;color:var(--muted)}',
+    'section[data-route="books"] .lt-sum b{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:22px;line-height:1.2;font-weight:700;color:var(--text)}',
+    'section[data-route="books"] .lt-sum em{font-style:normal;font-size:12px;color:var(--dim)}',
+    'section[data-route="books"] .lt-tie{margin:0;font-size:13px;color:var(--muted)}',
+    'section[data-route="books"] .lt-tie.off{color:var(--red)}',
+    'section[data-route="books"] .lt-errs{margin:0;padding:12px 16px;border:1px solid var(--red-deep);border-radius:12px;font-size:13px;color:var(--red);list-style:none;display:flex;flex-direction:column;gap:4px}',
+    'section[data-route="books"] .lt-wrap .hub-btn,section[data-route="books"] .lt-wrap select,section[data-route="books"] .lt-wrap .hub-export button{min-height:44px}',
+    '@media (max-width:640px){section[data-route="books"] .lt-sum b{font-size:20px}section[data-route="books"] .lt-head .hub-field{flex:1 1 100%}section[data-route="books"] .lt-wrap select{width:100%}}',
+    'section[data-route="books"] .mk-wrap{display:flex;flex-direction:column;gap:16px}',
+    'section[data-route="books"] .mk-table td.num input{width:140px;text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}',
+    'section[data-route="books"] .mk-table td small:empty{display:none}section[data-route="books"] .mk-table td small{display:block;margin-top:4px;font-size:11px;color:var(--dim);white-space:normal}',
+    'section[data-route="books"] .mk-table td small.mk-note{color:var(--muted)}',
+    'section[data-route="books"] .mk-table td small.mk-bad{color:var(--red)}',
+    'section[data-route="books"] .mk-memo{max-width:560px}',
+    'section[data-route="books"] .mk-memo input{width:100%;box-sizing:border-box}',
+    'section[data-route="books"] .mk-actions{display:flex;flex-direction:column;gap:8px;align-items:flex-start}',
+    'section[data-route="books"] .mk-ok{color:var(--green);margin:0}',
+    '@media (max-width:640px){section[data-route="books"] .mk-table thead{display:none}section[data-route="books"] .mk-table,section[data-route="books"] .mk-table tbody{display:block}section[data-route="books"] .mk-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;padding:12px;border-bottom:1px solid var(--line)}section[data-route="books"] .mk-table td{display:flex;flex-direction:column;padding:0;border:0;white-space:normal;min-width:0}section[data-route="books"] .mk-table td::before{content:attr(data-label);font-size:10px;color:var(--muted);font-family:Inter,system-ui,sans-serif}section[data-route="books"] .mk-table td.num{text-align:left}section[data-route="books"] .mk-table td.mk-px{grid-column:1/-1}section[data-route="books"] .mk-table td.num input{width:100%;box-sizing:border-box;text-align:left}section[data-route="books"] .mk-table td.mk-e{display:none}section[data-route="books"] .mk-preview td:first-child{grid-column:1/-1}section[data-route="books"] .mk-actions .hub-btn{align-self:stretch}section[data-route="books"] .mk-actions{align-items:stretch}}',
+    '@media (max-width:640px){section[data-route="books"] .tr-hero b{font-size:24px}}',
+    'section[data-route="books"] .tr-table th:nth-child(-n+2),section[data-route="books"] .tr-table td:nth-child(-n+2){text-align:left;font-family:inherit}',
+    '@media (max-width:640px){section[data-route="books"] .tr-table{font-size:11px}section[data-route="books"] .tr-table th,section[data-route="books"] .tr-table td{padding:8px 4px;min-width:0;white-space:normal;overflow-wrap:anywhere}section[data-route="books"] .tr-table th{font-size:10px;vertical-align:bottom}section[data-route="books"] .tr-table td.num{font-size:11px;white-space:nowrap}section[data-route="books"] .tr-table tr{display:grid;grid-template-columns:repeat(6,minmax(0,1fr))}section[data-route="books"] .tr-table tr>:nth-child(1){grid-column:span 2}section[data-route="books"] .tr-table tr>:nth-child(2){grid-column:span 4}section[data-route="books"] .tr-table tr>:nth-child(n+3):nth-child(-n+5){grid-column:span 2}section[data-route="books"] .tr-table tr>:nth-child(n+6){grid-column:span 3}section[data-route="books"] .tr-table tbody tr>*{border-bottom:0}section[data-route="books"] .tr-table tbody tr{border-bottom:1px solid var(--line)}}',
+    '@media (max-width:640px){section[data-route="books"] .books-st .hub-toolbar>.hub-export{margin:0}section[data-route="books"] .books-entry>.hub-btn.primary{align-self:stretch}section[data-route="books"] .books-st .st-hero b{font-size:24px}section[data-route="books"] .books-st .hub-table td:not(.num),section[data-route="books"] .books-view .hub-table td:not(.num){white-space:normal;min-width:84px}section[data-route="books"] .books-view .hub-table td.num,section[data-route="books"] .books-view .hub-table th.num{white-space:nowrap}section[data-route="books"] .books-head .hub-field{flex:1 1 100%}section[data-route="books"] .books-head .hub-field select{width:100%}section[data-route="books"] .books-newbtn{flex:1 1 100%;margin-left:0}section[data-route="books"] .books-acctform .hub-field{flex:1 1 100%}section[data-route="books"] .hub-tabs button{padding-left:10px;padding-right:10px}section[data-route="books"] .books-bar-right{margin-left:0;width:100%}section[data-route="books"] .books-panel{padding:16px}}',
+    '@media (max-width:640px){section[data-route="books"] .books-st .hub-table{font-size:11px}section[data-route="books"] .books-st .hub-table th,section[data-route="books"] .books-st .hub-table td{padding:8px 3px}section[data-route="books"] .books-st .hub-table th{font-size:10px}section[data-route="books"] .books-st tr.st-line td:first-child{padding-left:8px;white-space:nowrap}section[data-route="books"] .books-st .hub-table td.num{font-size:11px}section[data-route="books"] .books-st .hub-table th,section[data-route="books"] .books-st .hub-table th.num{white-space:normal;vertical-align:bottom}section[data-route="books"] .books-st .hub-table td:not(.num){min-width:0;overflow-wrap:normal;word-break:normal}section[data-route="books"] .books-st .hub-table:has(th:nth-child(4)) tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}section[data-route="books"] .books-st .hub-table:has(th:nth-child(6)) tr{grid-template-columns:repeat(4,minmax(0,1fr))}section[data-route="books"] .books-st .hub-table:has(th:nth-child(4)) tr>:nth-child(-n+2){grid-column:1/-1}section[data-route="books"] .books-st .hub-table:has(th:nth-child(4)) thead tr>:first-child{display:none}section[data-route="books"] .books-st .hub-table:has(th:nth-child(4)) tbody tr>:first-child{padding-bottom:0;border-bottom:0;font-size:10px;color:var(--muted)}section[data-route="books"] .books-st .hub-table:has(th:nth-child(4)) tbody tr>:nth-child(2){padding-top:2px;border-bottom:0}section[data-route="books"] .books-st .hub-table:has(th:nth-child(4)) tr>:first-child:empty{display:none}}',
+    'section[data-route="books"] .lt-sec .hub-table td:not(.num){white-space:nowrap;min-width:0}'
+  ];
+  (function () {
+    if (document.getElementById('books-css')) return;
+    var st = document.createElement('style'); st.id = 'books-css'; st.textContent = BOOKS_CSS.join('\n');
+    (document.head || document.documentElement).appendChild(st);
+  })();
+
+  var root = null, user = null, active = false, started = false;
+  var S = null, EPOCH = 0;  // EPOCH keeps request guards unique across sign-out / sign-in
+  function fresh() {
+    return { loading: false, err: '', entities: [], entityId: null, manager: false, admin: false, adminKnown: false,
+      accounts: [], accountsErr: '', accountsReady: false, tab: '', typeFilter: 'all', newOpen: false, acctOpen: false, acctErr: '', acctBusy: false, entOpen: false,
+      period: null, sp: null, sview: null, sseq: EPOCH, form: null, members: null, membersErr: '', posting: false, postMsg: '', postErr: '', seq: (EPOCH += 1000000), jseq: EPOCH, createErr: '', creating: false, createName: '', jview: null, tview: null, trview: null, mview: null, lview: null, cview: null, closes: null, stressFilled: false, detailId: null };
+  }
+  S = fresh();
+
+  /* ---------- helpers ---------- */
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+  function msg(e) { return (e && e.message) ? e.message : String(e || 'Something went wrong'); }
+  function client() { return typeof window.hubClient === 'function' ? window.hubClient() : null; }
+
+  // integer cents, same rounding as books-core.js c(); never sum floats
+  function cents(x) {
+    if (x === null || x === undefined || x === '') return 0;
+    var n = Number(x);
+    return isFinite(n) ? Math.round(n * 100 + (n < 0 ? -1e-9 : 1e-9)) : 0;
+  }
+  function money(c) {
+    var a = Math.abs(c), whole = Math.floor(a / 100), frac = a % 100;
+    var w = String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (c < 0 ? '-' : '') + w + '.' + (frac < 10 ? '0' : '') + frac;
+  }
+  function lineMoney(v) { var c = cents(v); return c === 0 ? '' : money(c); }
+  function slug(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'entity'; }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function thisMonth() { var d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1); }
+  function entity() { for (var i = 0; i < S.entities.length; i++) if (S.entities[i].id === S.entityId) return S.entities[i]; return null; }
+  function entityLabel(e) { return e.kind === 'practice' ? e.name + ' (practice)' : e.name; }
+  function foot() { return el('p', 'books-foot', DISCLAIMER); }
+
+  function remember(id) { try { localStorage.setItem(KEY, id); } catch (e) { /* private mode */ } }
+  function recall() { try { return localStorage.getItem(KEY); } catch (e) { return null; } }
+
+  /* ---------- data ---------- */
+  function loadAll(selectId) {
+    var c = client(); if (!c || !user) return;
+    S.loading = true; S.err = ''; render();
+    var my = ++S.seq;
+    c.from('entities').select('id,name,kind').order('name').then(function (r) {
+      if (my !== S.seq) return;
+      if (r.error) throw r.error;
+      S.entities = r.data || [];
+      var want = selectId || S.entityId || recall(), ids = S.entities.map(function (e) { return e.id; });
+      S.entityId = ids.indexOf(want) >= 0 ? want : (ids[0] || null);
+      S.loading = false;
+      if (selectId && S.entityId === selectId) remember(selectId);
+      return loadEntity();
+    }).catch(function (e) {
+      if (my !== S.seq) return;
+      S.loading = false; S.err = msg(e); S.entities = []; render();
+    });
+    if (!S.adminKnown) {
+      c.from('members').select('role').eq('id', user.id).then(function (r) {
+        var row = r && !r.error && r.data ? (Array.isArray(r.data) ? r.data[0] : r.data) : null;
+        S.admin = !!row && row.role === 'admin'; S.adminKnown = true; render();
+      }, function () { S.adminKnown = true; });
+    }
+  }
+
+  function loadEntity() {
+    var c = client(), id = S.entityId;
+    S.jview = null; S.detailId = null; S.sview = null; S.tview = null; S.trview = null; S.mview = null; S.lview = null; S.cview = null; S.closes = null; S.refreshClose = null; S.sp = null; S.form = null; S.posting = false; S.openPanel = null; S.refreshPanel = null; S.members = null; S.membersErr = ''; S.postMsg = ''; S.postErr = ''; S.manager = false; S.accounts = []; S.accountsErr = ''; S.accountsReady = false; S.typeFilter = 'all';
+    S.jseq++; S.sseq++;
+    if (!id) { render(); return; }
+    var my = ++S.seq;
+    render();
+    var mgr = Promise.resolve(c.rpc('books_is_manager', { p_entity: id })).then(function (r) {
+      return !!(r && !r.error && r.data === true);
+    }, function () { return false; });
+    var acc = Promise.resolve(c.from('accounts').select('id,code,name,type,subtype,asset,is_active').eq('entity_id', id));
+    return Promise.all([mgr, acc]).then(function (res) {
+      if (my !== S.seq || id !== S.entityId) return;
+      S.manager = res[0];
+      if (res[1].error) S.accountsErr = msg(res[1].error); else S.accounts = res[1].data || [];
+      S.accountsReady = true;
+      render();
+      loadCloses(id, my);
+      if (S.manager) loadMembers(id, my);
+    }).catch(function (e) {
+      if (my !== S.seq) return;
+      S.accountsErr = msg(e); S.accountsReady = true; render();
+    });
+  }
+
+  function selectEntity(id) {
+    if (id === S.entityId) return;
+    S.entityId = id; remember(id); S.period = null;
+    loadEntity();
+  }
+
+  function createPractice(name, form, input) {
+    var n = String(name || '').trim();
+    S.createName = String(name || '');
+    if (n.length < 1 || n.length > 80) { S.createErr = 'Enter a name of 1 to 80 characters.'; render(); return; }
+    var c = client(); if (!c) return;
+    S.creating = true; S.createErr = ''; render();
+    Promise.resolve(c.rpc('create_entity', { name: n, kind: 'practice' })).then(function (r) {
+      if (r && r.error) throw r.error;
+      S.creating = false; S.createErr = ''; S.createName = '';
+      loadAll(r && r.data ? String(r.data) : null);
+    }).catch(function (e) { S.creating = false; S.createErr = msg(e); render(); });
+  }
+
+  /* ---------- views ---------- */
+  function createForm() {
+    var f = el('form', 'books-create');
+    var lab = el('label', 'hub-field'); lab.appendChild(el('span', '', 'New practice entity'));
+    var inp = el('input'); inp.type = 'text'; inp.name = 'entityName'; inp.maxLength = 80; inp.autocomplete = 'off'; inp.value = S.createName;
+    inp.setAttribute('aria-label', 'Practice entity name');
+    lab.appendChild(inp); f.appendChild(lab);
+    var b = el('button', 'hub-btn primary', 'Create practice entity'); b.type = 'submit'; b.disabled = S.creating; f.appendChild(b);
+    var e = el('p', 'books-err', S.createErr); e.setAttribute('role', 'alert'); e.hidden = !S.createErr; f.appendChild(e);
+    f.addEventListener('submit', function (ev) { ev.preventDefault(); createPractice(inp.value); });
+    return f;
+  }
+
+  function subtypeChoices(type) {
+    var out = (ACCT_SUBTYPES[type] || []).slice();
+    if (!out.length) S.accounts.forEach(function (a) { if (a.type === type && a.subtype && out.indexOf(a.subtype) < 0) out.push(a.subtype); });
+    return out.sort();
+  }
+  function addAccount(f, done) {
+    var c = client(), id = S.entityId; if (!c) return;
+    S.acctBusy = true; S.acctErr = ''; done();
+    Promise.resolve(c.rpc('add_account', { entity: id, code: f.code, name: f.name, type: f.type, subtype: f.subtype, asset: f.asset || null })).then(function (r) {
+      if (r && r.error) throw r.error;
+      if (id !== S.entityId) return;
+      S.acctBusy = false; S.acctOpen = false; S.acctErr = '';
+      S.postMsg = '';
+      loadEntity();  // refetch the chart of accounts (and everything that reads it)
+    }).catch(function (e) {
+      S.acctBusy = false;
+      var t = msg(e);
+      S.acctErr = /duplicate|unique/i.test(t) ? 'An account with that code already exists. Choose another code.' : 'Could not add the account: ' + t.replace(/\.$/, '') + '.';
+      if (id === S.entityId) render();
+    });
+  }
+  function addAccountForm() {
+    var form = el('form', 'books-acctform'); form.noValidate = true;
+    var f = { code: '', name: '', type: 'expense', subtype: '', asset: '' };
+    function field(label, node) { var l = el('label', 'hub-field'); l.appendChild(el('span', '', label)); l.appendChild(node); return l; }
+    var code = el('input'); code.name = 'code'; code.maxLength = 12; code.autocomplete = 'off'; code.placeholder = 'e.g. 6150';
+    var name = el('input'); name.name = 'name'; name.maxLength = 80; name.autocomplete = 'off'; name.placeholder = 'e.g. Software and subscriptions';
+    var type = el('select'); type.name = 'type';
+    TYPES.forEach(function (t) { var o = el('option', '', t.charAt(0).toUpperCase() + t.slice(1)); o.value = t; type.appendChild(o); });
+    type.value = f.type;
+    var subIn = el('input'); subIn.name = 'subtype'; subIn.autocomplete = 'off'; subIn.placeholder = 'e.g. software'; subIn.setAttribute('list', 'books-subtypes');
+    var subSel = el('select'); subSel.name = 'subtypeSel';
+    var dl = el('datalist'); dl.id = 'books-subtypes';
+    var asset = el('select'); asset.name = 'asset';
+    [['', 'None (not a held asset)']].concat(ASSETS.map(function (a) { return [a, a]; })).forEach(function (p) { var o = el('option', '', p[1]); o.value = p[0]; asset.appendChild(o); });
+    var subWrap = el('span', 'books-subwrap'), assetField = field('Holds asset', asset);
+    function syncType() {
+      f.type = type.value;
+      var fixed = ACCT_SUBTYPES[f.type];
+      clear(subWrap); clear(dl); clear(subSel);
+      if (fixed) {
+        fixed.forEach(function (x) { var o = el('option', '', x); o.value = x; subSel.appendChild(o); });
+        subSel.value = fixed.indexOf(f.subtype) >= 0 ? f.subtype : fixed[0]; f.subtype = subSel.value;
+        subWrap.appendChild(subSel);
+      } else {
+        subtypeChoices(f.type).forEach(function (x) { var o = el('option'); o.value = x; dl.appendChild(o); });
+        subIn.value = f.subtype; subWrap.appendChild(subIn); subWrap.appendChild(dl);
+      }
+      assetField.hidden = f.type !== 'asset';
+      if (f.type !== 'asset') { f.asset = ''; asset.value = ''; }
+    }
+    type.addEventListener('change', function () { f.subtype = ''; syncType(); });
+    subIn.addEventListener('input', function () { f.subtype = subIn.value.trim().toLowerCase().replace(/\s+/g, '_'); });
+    subSel.addEventListener('change', function () { f.subtype = subSel.value; });
+    asset.addEventListener('change', function () { f.asset = asset.value; });
+    form.appendChild(field('Code', code)); form.appendChild(field('Name', name)); form.appendChild(field('Type', type));
+    var subField = el('label', 'hub-field'); subField.appendChild(el('span', '', 'Subtype')); subField.appendChild(subWrap); form.appendChild(subField);
+    form.appendChild(assetField);
+    syncType();
+    var go = el('button', 'hub-btn primary', S.acctBusy ? 'Adding…' : 'Add account'); go.type = 'submit'; go.disabled = S.acctBusy;
+    var cancel = el('button', 'hub-btn ghost', 'Cancel'); cancel.type = 'button';
+    var err = el('p', 'books-err', S.acctErr); err.setAttribute('role', 'alert'); err.hidden = !S.acctErr;
+    cancel.addEventListener('click', function () { S.acctOpen = false; S.acctErr = ''; render(); });
+    form.appendChild(go); form.appendChild(cancel); form.appendChild(err);
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      if (S.acctBusy) return;
+      var errs = [];
+      f.code = code.value.trim(); f.name = name.value.trim();
+      if (!/^[0-9A-Za-z._-]{1,12}$/.test(f.code)) errs.push('Code is 1 to 12 letters, numbers, dots, dashes or underscores.');
+      else if (S.accounts.some(function (a) { return a.code === f.code; })) errs.push('An account with code ' + f.code + ' already exists.');
+      if (f.name.length < 1 || f.name.length > 80) errs.push('Name is 1 to 80 characters.');
+      if (!/^[a-z_]{1,40}$/.test(f.subtype)) errs.push('Subtype is lower-case letters and underscores, like software or bank_fees.');
+      if (errs.length) { err.textContent = errs.join(' '); err.hidden = false; return; }
+      addAccount(f, function () { go.disabled = true; go.textContent = 'Adding…'; err.hidden = true; });
+    });
+    return form;
+  }
+
+  function accountsView() {
+    var box = el('div', 'books-view'), e = entity();
+    var rows = S.accounts.map(function (a) {
+      return { id: a.id, code: a.code, name: a.name, type: a.type, subtype: a.subtype, asset: a.asset,
+        activeText: a.is_active === false ? 'No' : 'Yes' };
+    });
+    var cols = [{ key: 'code', label: 'Code' }, { key: 'name', label: 'Name' }, { key: 'type', label: 'Type' },
+      { key: 'subtype', label: 'Subtype' }, { key: 'asset', label: 'Asset' }, { key: 'activeText', label: 'Active' }];
+    var tbox = el('div'), bar = el('div', 'books-bar hub-toolbar'), sum = el('p', 'hub-sum'), detail = el('div', 'books-detail');
+    function toggleActive(row) {
+      var c = client(), id = S.entityId, makeActive = row.activeText !== 'Yes';
+      Promise.resolve(c.rpc('set_account_active', { account: row.id, active: makeActive })).then(function (r) {
+        if (r && r.error) throw r.error;
+        if (id === S.entityId) loadEntity();
+      }).catch(function (err) {
+        clear(detail); var p = el('p', 'books-err', 'Could not change the account: ' + msg(err)); p.setAttribute('role', 'alert'); detail.appendChild(p);
+      });
+    }
+    function draw() {
+      clear(tbox);
+      var shown = HubUI.filterRows(rows, { type: S.typeFilter });
+      var nAct = shown.filter(function (r) { return r.activeText === 'Yes'; }).length;
+      sum.textContent = ''; var sb = el('b', '', shown.length); sum.appendChild(sb);
+      sum.appendChild(document.createTextNode(' account' + (shown.length === 1 ? '' : 's') + ' · ' + nAct + ' active'));
+      sum.hidden = !!S.accountsErr;
+      tbox.appendChild(HubUI.table({ columns: cols, rows: shown, sortKey: 'code', sortDir: 'asc', error: S.accountsErr || null,
+        empty: 'Nothing here yet.',
+        emptyHint: S.typeFilter !== 'all' ? 'No ' + S.typeFilter + ' accounts. Choose another type.' : 'This entity has no chart of accounts yet.',
+        emptyAction: S.manager && S.typeFilter === 'all' ? { label: 'Add account', onClick: function () { S.acctOpen = true; render(); } } : null,
+        onRowClick: S.manager ? function (row) {
+          clear(detail);
+          detail.appendChild(el('h3', '', row.code + ' ' + row.name));
+          detail.appendChild(el('p', 'books-note', row.activeText === 'Yes' ? 'Active: new entries can use this account.' : 'Inactive: new entries cannot use this account. Past entries are unchanged.'));
+          var b = el('button', 'hub-btn' + (row.activeText === 'Yes' ? ' danger' : ''), row.activeText === 'Yes' ? 'Deactivate account' : 'Reactivate account');
+          b.type = 'button'; b.addEventListener('click', function () { b.disabled = true; toggleActive(row); });
+          detail.appendChild(b);
+        } : null }));
+    }
+    bar.appendChild(HubUI.dropdown({ label: 'Type', value: S.typeFilter,
+      options: [{ value: 'all', label: 'All types' }].concat(TYPES.map(function (t) { return { value: t, label: t.charAt(0).toUpperCase() + t.slice(1) }; })),
+      onChange: function (v) { S.typeFilter = v; draw(); } }));
+    bar.appendChild(sum);
+    var right = el('div', 'books-bar-right');
+    if (S.manager) {
+      var add = el('button', 'hub-btn primary', 'Add account'); add.type = 'button';
+      add.setAttribute('aria-expanded', S.acctOpen ? 'true' : 'false'); add.setAttribute('aria-controls', 'booksAcctPanel');
+      add.addEventListener('click', function () { S.acctOpen = !S.acctOpen; S.acctErr = ''; render(); });
+      right.appendChild(add);
+    }
+    right.appendChild(HubUI.exportBar({ columns: cols, filename: 'accounts-' + slug(e && e.name) + '.csv',
+      rows: function () { return HubUI.sortRows(HubUI.filterRows(rows, { type: S.typeFilter }), 'code', 'asc'); } }));
+    bar.appendChild(right);
+    box.appendChild(bar);
+    if (S.manager && S.acctOpen) {
+      var panel = el('div', 'books-panel'); panel.id = 'booksAcctPanel';
+      panel.appendChild(el('h3', '', 'New account'));
+      panel.appendChild(addAccountForm());
+      box.appendChild(panel);
+    }
+    box.appendChild(tbox); box.appendChild(detail); draw();
+    if (!S.manager) box.appendChild(el('p', 'books-hint', 'Only the entity’s managers can add or change accounts.'));
+    return box;
+  }
+
+  function journalView() {
+    var box = el('div', 'books-view');
+    if (!S.manager) { box.appendChild(el('p', 'books-note', MANAGERS_ONLY)); return box; }
+    var e = entity(), id = S.entityId;
+    var spec = S.period && S.period.spec ? S.period.spec : thisMonth();
+    var range = HubUI.periodRange(spec);
+    S.period = { spec: spec, from: range.from, to: range.to };
+    var results = el('div');
+    var top = el('div', 'books-bar books-jtop');
+    top.appendChild(HubUI.periodPicker({ value: spec, onChange: function (r) {
+      S.period = { spec: { from: r.from, to: r.to }, from: r.from, to: r.to }; S.detailId = null; load();
+    } }));
+    var newBtn = el('button', 'hub-btn primary books-newbtn', 'New entry'); newBtn.type = 'button';
+    newBtn.setAttribute('aria-controls', 'booksNewPanel');
+    top.appendChild(newBtn);
+    box.appendChild(top);
+    var posted = el('p', 'books-ok', S.postMsg); posted.setAttribute('role', 'status'); posted.hidden = !S.postMsg;
+    box.appendChild(posted);
+    // New entry opens right here, above the list, instead of on a tab of its own
+    var panel = el('div', 'books-panel'); panel.id = 'booksNewPanel';
+    function drawPanel() {
+      clear(panel);
+      panel.hidden = !S.newOpen;
+      newBtn.textContent = S.newOpen ? 'Close form' : 'New entry';
+      newBtn.className = 'hub-btn books-newbtn' + (S.newOpen ? '' : ' primary');
+      newBtn.setAttribute('aria-expanded', S.newOpen ? 'true' : 'false');
+      if (!S.newOpen) return;
+      panel.appendChild(el('h3', '', 'New journal entry'));
+      panel.appendChild(newEntryView());
+    }
+    function openPanel(on) {
+      S.newOpen = on;
+      if (on) { S.postMsg = ''; posted.hidden = true; }
+      drawPanel();
+      if (on) { var first = panel.querySelector('input,select'); if (first && first.focus) first.focus(); if (panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest' }); }
+    }
+    newBtn.addEventListener('click', function () { openPanel(!S.newOpen); });
+    S.refreshPanel = function () { if (S.newOpen && document.body.contains(panel)) drawPanel(); };
+    S.openPanel = openPanel;
+    box.appendChild(panel);
+    box.appendChild(results);
+    drawPanel();
+
+    var SEL_LINES = 'journal_lines(line_no,account_id,debit,credit,asset,quantity,segment,tag,memo)';
+    var SEL = 'id,entry_date,memo,source,basis,reverses_entry_id,posted_by,posted_at,' + SEL_LINES;
+    var revMap = {};  // original entry id -> { id, entry_date, memo } of its reversal
+    var known = {};   // entry id -> { id, entry_date, memo } for entries seen so far (list, links)
+
+    function toRow(je) {
+      var sum = 0;
+      (je.journal_lines || []).forEach(function (l) { sum += cents(l.debit); });
+      return { id: je.id, entry_date: je.entry_date, memo: je.memo, source: je.source, basis: je.basis,
+        reverses_entry_id: je.reverses_entry_id || null, posted_by: je.posted_by || null, posted_at: je.posted_at || null,
+        debitCents: sum, debits: sum / 100, lines: je.journal_lines || [] };
+    }
+    function reversedBy(id) { return revMap[id] || null; }
+
+    function load() {
+      var my = ++S.jseq, p = S.period, c = client();
+      clear(results); results.appendChild(HubUI.skeleton({ rows: 4 }));
+      Promise.resolve(c.from('journal_entries').select(SEL)
+        .eq('entity_id', id).gte('entry_date', p.from).lte('entry_date', p.to)).then(function (r) {
+        if (my !== S.jseq) return;
+        if (r.error) throw r.error;
+        var data = r.data || [], ids = data.map(function (je) { return je.id; });
+        if (!ids.length) return { data: data, rev: [] };
+        // the reversal may be dated outside the chosen period, so ask for it by the ids shown
+        var chunks = [];
+        for (var k = 0; k < ids.length; k += 50) chunks.push(ids.slice(k, k + 50));  // keep the request URL short
+        return Promise.all(chunks.map(function (ch) {
+          return Promise.resolve(c.from('journal_entries').select('id,entry_date,memo,reverses_entry_id').in('reverses_entry_id', ch));
+        })).then(function (rrs) {
+          var rev = [];
+          rrs.forEach(function (rr) { if (rr.error) throw rr.error; rev = rev.concat(rr.data || []); });
+          return { data: data, rev: rev };
+        });
+      }).then(function (o) {
+        if (!o || my !== S.jseq) return;
+        revMap = {};
+        o.rev.forEach(function (x) { revMap[x.reverses_entry_id] = { id: x.id, entry_date: x.entry_date, memo: x.memo }; known[x.id] = revMap[x.id]; });
+        show(o.data, '');
+      }).catch(function (err) { if (my === S.jseq) show([], msg(err)); });
+    }
+
+    function who(uid) {
+      if (!uid) return 'unknown';
+      var m = (S.members || []).filter(function (x) { return x.id === uid; })[0];
+      if (m && m.name) return m.name;
+      return user && user.id === uid ? 'you' : String(uid).slice(0, 8);
+    }
+    function stamp(iso) {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return '';
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+    function label(x) { return x.entry_date + ' ' + (x.memo || ''); }
+
+    function show(data, error) {
+      var p = S.period;
+      var rows = data.map(toRow);
+      rows.forEach(function (r) { known[r.id] = { id: r.id, entry_date: r.entry_date, memo: r.memo }; r.reversedById = reversedBy(r.id) ? reversedBy(r.id).id : ''; });
+      var byId = {}; S.accounts.forEach(function (a) { byId[a.id] = a; });
+      clear(results);
+      var cols = [{ key: 'entry_date', label: 'Date' }, { key: 'memo', label: 'Memo' },
+        { key: 'source', label: 'Source', format: function (v, r) { return r.reversedById ? v + ' · reversed' : v; } },
+        { key: 'basis', label: 'Basis' }, { key: 'debitCents', label: 'Debits', align: 'right', format: function (v) { return money(v); } }];
+      var csvCols = [{ key: 'entry_date', label: 'Date' }, { key: 'memo', label: 'Memo' }, { key: 'source', label: 'Source' },
+        { key: 'basis', label: 'Basis' }, { key: 'debits', label: 'Debits' }, { key: 'reversedById', label: 'Reversed by' }];
+      var detail = el('div', 'books-detail');
+      var tb = el('div', 'hub-toolbar'), jsum = el('p', 'hub-sum'), totalDr = 0;
+      rows.forEach(function (r) { totalDr += r.debitCents; });
+      if (!error) {
+        jsum.appendChild(el('b', '', rows.length));
+        jsum.appendChild(document.createTextNode(' entr' + (rows.length === 1 ? 'y' : 'ies') + (rows.length ? ' · total debits ' : '')));
+        if (rows.length) jsum.appendChild(el('b', '', money(totalDr)));
+        tb.appendChild(jsum);
+      }
+      tb.appendChild(HubUI.exportBar({ columns: csvCols, filename: 'journal-' + slug(e && e.name) + '-' + p.from + '-' + p.to + '.csv',
+        rows: function () { return HubUI.sortRows(rows, 'entry_date', 'desc'); } }));
+      results.appendChild(tb);
+
+      var dseq = 0;
+      function openDetail(row) {
+        var my = ++dseq;
+        S.detailId = row.id;
+        clear(detail);
+        var hint = results.querySelector('.books-hint'); if (hint) hint.hidden = true;
+        detail.appendChild(el('h3', '', label(row)));
+        var meta = el('div', 'books-meta');
+        function kv(k, v) { meta.appendChild(el('p', '', k + (v === null ? '' : ': ' + v))); }
+        kv('Source', row.source || ''); kv('Basis', row.basis || '');
+        var when = row.posted_at ? stamp(row.posted_at) : '';
+        meta.appendChild(el('p', '', 'Posted by ' + who(row.posted_by) + (when ? ' on ' + when : '')));
+        detail.appendChild(meta);
+
+        var links = el('div', 'books-links');
+        function link(prefix, x) {
+          var b = el('button', 'hub-btn ghost books-link', prefix + ': ' + label(x)); b.type = 'button';
+          b.addEventListener('click', function () { openById(x.id); });
+          return b;
+        }
+        if (row.reverses_entry_id) {
+          var ro = known[row.reverses_entry_id];
+          if (ro) links.appendChild(link('Reverses', ro));
+          else {
+            var ph = el('p', 'books-hint', 'Reverses: loading…'); links.appendChild(ph);
+            Promise.resolve(client().from('journal_entries').select('id,entry_date,memo').eq('id', row.reverses_entry_id)).then(function (r) {
+              var x = r && r.data && r.data[0];
+              if (my !== dseq || !x) { if (my === dseq) ph.textContent = 'Reverses: entry ' + String(row.reverses_entry_id).slice(0, 8); return; }
+              known[x.id] = x; links.replaceChild(link('Reverses', x), ph);
+            }).catch(function () { if (my === dseq) ph.textContent = 'Reverses: entry ' + String(row.reverses_entry_id).slice(0, 8); });
+          }
+        }
+        var rv = reversedBy(row.id);
+        if (rv) links.appendChild(link('Reversed by', rv));
+        if (links.firstChild) detail.appendChild(links);
+
+        var lcols = [{ key: 'line_no', label: 'Line' },
+          { key: 'account', label: 'Account', format: function (v, l) {
+            var a = byId[l.account_id]; return a ? a.code + ' ' + a.name : l.account_id; } },
+          { key: 'debit', label: 'Debit', align: 'right', format: lineMoney },
+          { key: 'credit', label: 'Credit', align: 'right', format: lineMoney },
+          { key: 'asset', label: 'Asset' }, { key: 'quantity', label: 'Quantity', align: 'right' },
+          { key: 'segment', label: 'Segment' }, { key: 'tag', label: 'Tag' }, { key: 'memo', label: 'Memo' }];
+        detail.appendChild(HubUI.table({ columns: lcols, rows: row.lines, sortKey: 'line_no', sortDir: 'asc' }));
+        detail.appendChild(reverseSection(row, rv));
+      }
+
+      // open an entry that is not in the current list (a link target): load it with its lines and its reversal
+      function openById(eid) {
+        for (var i = 0; i < rows.length; i++) if (rows[i].id === eid) { openDetail(rows[i]); detail.scrollIntoView && detail.scrollIntoView({ block: 'nearest' }); return; }
+        var c = client(), my = ++dseq;
+        Promise.all([
+          Promise.resolve(c.from('journal_entries').select(SEL).eq('id', eid)),
+          Promise.resolve(c.from('journal_entries').select('id,entry_date,memo,reverses_entry_id').in('reverses_entry_id', [eid]))
+        ]).then(function (rs) {
+          if (my !== dseq) return;
+          if (rs[0].error) throw rs[0].error;
+          if (rs[1].error) throw rs[1].error;
+          var je = rs[0].data && rs[0].data[0]; if (!je) throw new Error('Entry not found');
+          (rs[1].data || []).forEach(function (x) { revMap[x.reverses_entry_id] = { id: x.id, entry_date: x.entry_date, memo: x.memo }; known[x.id] = revMap[x.id]; });
+          var r = toRow(je); known[r.id] = { id: r.id, entry_date: r.entry_date, memo: r.memo };
+          dseq = my - 1; openDetail(r);
+        }).catch(function (err) { if (my === dseq) { clear(detail); detail.appendChild(el('p', 'books-err', 'Could not load that entry: ' + msg(err))); } });
+      }
+
+      function reverseSection(row, rv) {
+        var sec = el('div', 'books-reverse');
+        if (row.source === 'reversal') { sec.appendChild(el('p', 'books-hint books-revnote', 'Reversals can’t be reversed.')); return sec; }
+        if (rv) { sec.appendChild(el('p', 'books-hint books-revnote', 'This entry was reversed on ' + rv.entry_date + '.')); return sec; }
+        var btn = el('button', 'hub-btn books-revbtn', 'Reverse entry'); btn.type = 'button';
+        btn.setAttribute('aria-expanded', 'false');
+        sec.appendChild(btn);
+        var form = el('form', 'books-revform'); form.hidden = true; form.noValidate = true;
+        var fd = el('label', 'hub-field', 'Date'), dIn = el('input'); dIn.type = 'date'; dIn.name = 'rdate'; dIn.value = today(); dIn.max = today(); fd.appendChild(dIn);
+        var fm = el('label', 'hub-field', 'Memo (optional)'), mIn = el('input'); mIn.type = 'text'; mIn.name = 'rmemo'; mIn.maxLength = 200; mIn.placeholder = 'Reversal of ' + (row.memo || ''); fm.appendChild(mIn);
+        var note = el('p', 'books-hint', 'This posts a mirror entry (debits and credits swapped). The original stays in the books.');
+        var go = el('button', 'hub-btn primary', 'Post reversal'); go.type = 'submit';
+        var cancel = el('button', 'hub-btn ghost', 'Cancel'); cancel.type = 'button';
+        var err = el('p', 'books-err'); err.setAttribute('role', 'alert'); err.hidden = true;
+        var acts = el('div', 'books-revacts'); acts.appendChild(go); acts.appendChild(cancel);
+        [fd, fm, note, acts, err].forEach(function (n) { form.appendChild(n); });
+        sec.appendChild(form);
+        btn.addEventListener('click', function () { form.hidden = !form.hidden; btn.setAttribute('aria-expanded', form.hidden ? 'false' : 'true'); if (!form.hidden) dIn.focus(); });
+        cancel.addEventListener('click', function () { form.hidden = true; err.hidden = true; btn.setAttribute('aria-expanded', 'false'); btn.focus(); });
+        var busy = false;
+        form.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          if (busy) return;
+          var d = dIn.value;
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) { err.textContent = 'Pick the date for the reversal.'; err.hidden = false; return; }
+          if (d > today()) { err.textContent = 'The reversal date can’t be after today.'; err.hidden = false; return; }
+          var c = client(); if (!c) return;
+          busy = true; go.disabled = true; err.hidden = true;
+          Promise.resolve(c.rpc('reverse_entry', { entry: row.id, entry_date: d, memo: mIn.value.trim() })).then(function (r) {
+            if (r && r.error) throw r.error;
+            if (!r || !r.data) throw new Error('The server did not confirm the reversal');
+            busy = false;
+            if (id !== S.entityId) return;
+            S.postMsg = 'Reversed. New entry ' + String(r.data).slice(0, 8) + '.';
+            S.detailId = row.id;
+            S.jview = { entityId: S.entityId, node: journalView() };
+            S.sview = null; S.tview = null; S.trview = null; S.mview = null; S.lview = null;
+            render();
+          }).catch(function (er) {
+            busy = false; go.disabled = false;
+            err.textContent = msg(er); err.hidden = false;
+          });
+        });
+        return sec;
+      }
+
+      results.appendChild(HubUI.table({ columns: cols, rows: rows, sortKey: 'entry_date', sortDir: 'desc', error: error || null,
+        empty: 'Nothing here yet.', emptyHint: 'No entries dated ' + p.from + ' to ' + p.to + '. Pick another period or post one.',
+        emptyAction: S.manager ? { label: 'New entry', onClick: function () { openPanel(true); } } : null,
+        onRowClick: openDetail }));
+      if (rows.length) results.appendChild(el('p', 'books-hint', 'Select an entry to see its lines.'));
+      results.appendChild(detail);
+      if (S.detailId) {
+        var found = false;
+        for (var i = 0; i < rows.length; i++) if (rows[i].id === S.detailId) { openDetail(rows[i]); found = true; break; }
+        if (!found && !error) openById(S.detailId);  // opened through a link from outside this period
+      }
+    }
+    load();
+    return box;
+  }
+
+
+  /* ---------- Statements (C1): trial balance, balance sheet, operations. All math is BooksCore; this only lays it out. ---------- */
+  var ST_TABS = [{ id: 'tb', label: 'Trial balance' }, { id: 'bs', label: 'Balance sheet' }, { id: 'ops', label: 'Operations' }];
+  var ST_NAMES = { tb: 'Trial balance', bs: 'Balance sheet', ops: 'Statement of operations' };
+
+  // balances come back debit-positive and go to BooksCore unchanged
+  function amtText(v, total) {
+    if (v === null || v === undefined) return '';
+    var c = cents(v);
+    if (c === 0) return total ? '0.00' : '–';
+    return c < 0 ? '(' + money(-c) + ')' : money(c);
+  }
+  function plain(v) { return v === null || v === undefined || v === '' ? '' : cents(v) / 100; }  // a number, so the CSV formula guard leaves negatives alone
+  function specFromRange(r) {
+    var m;
+    if ((m = /^Q([1-4]) (\d{4})$/.exec(r.label || ''))) return m[2] + '-Q' + m[1];
+    if (/^\d{4}$/.test(r.label || '')) return r.label;
+    if (/^[A-Z][a-z]{2} \d{4}$/.test(r.label || '')) return r.from.slice(0, 7);
+    return { from: r.from, to: r.to };
+  }
+  function allZero(a, b) { return cents(a) === 0 && cents(b) === 0; }
+  // merge two {code,name,amount} line lists by code; when comparing, a missing side is 0
+  function mergeLines(cl, pl, cmp) {
+    var out = [], idx = {};
+    (cl || []).forEach(function (l) { idx[l.code] = out.length; out.push({ code: l.code, name: l.name, cur: l.amount, pri: cmp ? 0 : null }); });
+    (pl || []).forEach(function (l) {
+      if (idx[l.code] === undefined) { idx[l.code] = out.length; out.push({ code: l.code, name: l.name, cur: cmp ? 0 : null, pri: 0 }); }
+      out[idx[l.code]].pri = l.amount;
+    });
+    return out;
+  }
+  function pushLines(items, lines) {
+    lines.forEach(function (l) {
+      if (allZero(l.cur, l.pri)) return;
+      items.push({ kind: 'line', code: l.code, name: l.name, label: l.code + ' ' + l.name, cur: l.cur, pri: l.pri });
+    });
+  }
+
+  function tbModel(cur, pri) {
+    var tb = BooksCore.trialBalance(cur), pt = pri ? BooksCore.trialBalance(pri) : null, cmp = !!pt, by = {}, rows = [];
+    tb.rows.forEach(function (r) { by[r.code] = rows.length; rows.push({ kind: 'line', code: r.code, name: r.name, debit: r.debit, credit: r.credit, pdebit: cmp ? 0 : null, pcredit: cmp ? 0 : null }); });
+    if (pt) pt.rows.forEach(function (r) {
+      if (by[r.code] === undefined) { by[r.code] = rows.length; rows.push({ kind: 'line', code: r.code, name: r.name, debit: 0, credit: 0 }); }
+      rows[by[r.code]].pdebit = r.debit; rows[by[r.code]].pcredit = r.credit;
+    });
+    rows.sort(function (a, b) { return a.code < b.code ? -1 : a.code > b.code ? 1 : 0; });
+    rows.push({ kind: 'total', code: '', name: 'Total', debit: tb.totalDebit, credit: tb.totalCredit,
+      pdebit: pt ? pt.totalDebit : null, pcredit: pt ? pt.totalCredit : null });
+    var warns = [];
+    if (!tb.balanced) warns.push('Trial balance does not balance');
+    if (pt && !pt.balanced) warns.push('Trial balance does not balance (prior period)');
+    return { rows: rows, warns: warns, empty: !tb.rows.length && !(pt && pt.rows.length), cmp: cmp };
+  }
+
+  function bsModel(cur, pri, to, pto) {
+    var b = BooksCore.balanceSheet(cur, to), pb = pri ? BooksCore.balanceSheet(pri, pto) : null, cmp = !!pb, items = [], warns = [];
+    function P(x) { return pb ? x : null; }
+    items.push({ kind: 'head', label: 'Assets' });
+    ['cash', 'digital_assets', 'investments', 'other'].forEach(function (k) {
+      var g = b.assets[k], pg = pb ? pb.assets[k] : null, ls = mergeLines(g.lines, pg && pg.lines, cmp);
+      var zero = allZero(g.total, pg ? pg.total : 0) && ls.every(function (l) { return allZero(l.cur, l.pri); });
+      if (zero) return;
+      items.push({ kind: 'group', label: g.label, cur: g.total, pri: pg ? pg.total : null });
+      pushLines(items, ls);
+    });
+    items.push({ kind: 'total', label: 'Total assets', cur: b.assets.total, pri: pb ? pb.assets.total : null });
+    var ll = mergeLines(b.liabilities.lines, pb && pb.liabilities.lines, cmp);
+    if (!(allZero(b.liabilities.total, pb ? pb.liabilities.total : 0) && ll.every(function (l) { return allZero(l.cur, l.pri); }))) {
+      items.push({ kind: 'head', label: 'Liabilities' });
+      pushLines(items, ll);
+      items.push({ kind: 'total', label: 'Total liabilities', cur: b.liabilities.total, pri: pb ? pb.liabilities.total : null });
+    }
+    items.push({ kind: 'head', label: 'Members’ equity' });
+    [['contributions', 'Contributions'], ['distributions', 'Distributions'], ['allocatedEarnings', 'Allocated earnings'],
+      ['currentPeriodEarnings', 'Current-period earnings']].forEach(function (k) {
+      var pv = pb ? pb.equity[k[0]] : null;
+      if (allZero(b.equity[k[0]], pv)) return;
+      items.push({ kind: 'line', label: k[1], cur: b.equity[k[0]], pri: pv });
+    });
+    items.push({ kind: 'total', label: 'Total members’ equity', cur: b.equity.total, pri: P(pb && pb.equity.total) });
+    items.push({ kind: 'grand', label: 'Total liabilities and members’ equity', cur: b.totalLiabilitiesAndEquity, pri: P(pb && pb.totalLiabilitiesAndEquity) });
+    if (cents(b.check) !== 0) warns.push('Balance sheet does not balance by ' + money(Math.abs(cents(b.check))));
+    if (pb && cents(pb.check) !== 0) warns.push('Balance sheet does not balance by ' + money(Math.abs(cents(pb.check))) + ' (prior period)');
+    return { rows: items, warns: warns, empty: !(cur || []).length && !(pri || []).length, cmp: cmp };
+  }
+
+  function opsModel(cur, pri, from, to, pfrom, pto) {
+    var o = BooksCore.statementOfOperations(cur, from, to), po = pri ? BooksCore.statementOfOperations(pri, pfrom, pto) : null, cmp = !!po, items = [];
+    function pv(x) { return po ? x : null; }
+    items.push({ kind: 'head', label: 'Income' });
+    ['realizedGain', 'remeasurementDigital', 'remeasurementEquity', 'dividends', 'interest', 'other'].forEach(function (k) {
+      var g = o.income[k], pg = po ? po.income[k] : null;
+      if (allZero(g.total, pg ? pg.total : 0) && g.lines.every(function (l) { return cents(l.amount) === 0; }) &&
+          (!pg || pg.lines.every(function (l) { return cents(l.amount) === 0; }))) return;
+      items.push({ kind: 'line', label: g.label, cur: g.total, pri: pg ? pg.total : null });
+    });
+    items.push({ kind: 'total', label: 'Total income', cur: o.totalIncome, pri: pv(po && po.totalIncome) });
+    items.push({ kind: 'head', label: 'Expenses' });
+    var keys = Object.keys(o.expenses.groups);
+    if (po) Object.keys(po.expenses.groups).forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); });
+    keys.sort().forEach(function (k) {
+      var g = o.expenses.groups[k], pg = po ? po.expenses.groups[k] : null;
+      var ct = g ? g.total : (cmp ? 0 : null), pt = pg ? pg.total : (cmp ? 0 : null);
+      var lines = (g ? g.lines : []).concat(pg ? pg.lines : []);
+      if (allZero(ct, pt) && lines.every(function (l) { return cents(l.amount) === 0; })) return;
+      items.push({ kind: 'line', label: k, cur: ct, pri: pt });
+    });
+    items.push({ kind: 'total', label: 'Total expenses', cur: o.expenses.total, pri: pv(po && po.expenses.total) });
+    items.push({ kind: 'grand', label: 'Net income (loss)', cur: o.netIncome, pri: pv(po && po.netIncome) });
+    return { rows: items, warns: [], empty: !(cur || []).length && !(pri || []).length, cmp: cmp };
+  }
+
+  function findItem(items, label) { for (var i = 0; i < items.length; i++) if (items[i].label === label) return items[i]; return null; }
+
+  function statementsView() {
+    var box = el('div', 'books-view books-st'), id = S.entityId;
+    var st = S.sp = S.sp || { spec: thisMonth(), inner: 'tb', compare: true };
+    var data = null, loading = true, error = '';
+    var ctl = el('div', 'books-bar st-ctl'), results = el('div', 'st-results');
+    var cmpLabel = el('label', 'hub-field st-compare'), cmpBox = el('input');
+    cmpBox.type = 'checkbox'; cmpBox.name = 'compare'; cmpBox.checked = st.compare;
+    cmpLabel.appendChild(el('span', '', 'Compare to prior period')); cmpLabel.appendChild(cmpBox);
+    function hasPrior() { try { HubUI.priorPeriod(st.spec); return true; } catch (e) { return false; } }
+    function syncCmp() { cmpLabel.hidden = !hasPrior(); }
+
+    ctl.appendChild(HubUI.periodPicker({ value: st.spec, onChange: function (r) { st.spec = specFromRange(r); syncCmp(); load(); } }));
+    ctl.appendChild(cmpLabel);
+    cmpBox.addEventListener('change', function () { st.compare = cmpBox.checked; load(); });
+    box.appendChild(ctl);
+    box.appendChild(HubUI.tabs({ active: st.inner, tabs: ST_TABS, onChange: function (t) { st.inner = t; draw(); } }));
+    box.appendChild(results);
+    syncCmp();
+
+    function load() {
+      var my = ++S.sseq, c = client(), r = HubUI.periodRange(st.spec), pr = null;
+      if (st.compare && hasPrior()) pr = HubUI.priorPeriod(st.spec);
+      loading = true; error = ''; draw();
+      function fetchRows(rg) {
+        return Promise.resolve(c.rpc('account_balances', { entity: id, from_date: rg.from, to_date: rg.to })).then(function (res) {
+          if (res && res.error) throw res.error;
+          return (res && res.data) || [];
+        });
+      }
+      Promise.all([fetchRows(r), pr ? fetchRows(pr) : Promise.resolve(null)]).then(function (res) {
+        if (my !== S.sseq) return;
+        data = { cur: res[0], pri: res[1], range: r, prior: pr }; loading = false; draw();
+      }).catch(function (e) {
+        if (my !== S.sseq) return;
+        data = null; loading = false; error = msg(e); draw();
+      });
+    }
+
+    function draw() {
+      clear(results);
+      var e = entity(), r = HubUI.periodRange(st.spec), inner = st.inner, m = null;
+      var head = el('div', 'st-header');
+      head.appendChild(el('h3', '', e ? entityLabel(e) : ''));
+      head.appendChild(el('p', 'st-title', ST_NAMES[inner]));
+      head.appendChild(el('p', 'st-asof', inner === 'ops' ? 'For ' + r.label : 'As of ' + r.to));
+      results.appendChild(head);
+      var cols, csvCols, csvRows = [], items = [], opts = { rows: [], sortKey: null };
+      var pl = data && data.prior ? data.prior.label : '';
+      if (data) {
+        if (inner === 'tb') m = tbModel(data.cur, data.pri);
+        else if (inner === 'bs') m = bsModel(data.cur, data.pri, r.to, data.prior && data.prior.to);
+        else m = opsModel(data.cur, data.pri, r.from, r.to, data.prior && data.prior.from, data.prior && data.prior.to);
+        items = m.empty ? [] : m.rows;
+      }
+      var cmp = !!(m && m.cmp);
+      function lab(x) { return x.code ? x.code + ' ' + x.name : x.label; }
+      function num(key, total) { return function (v, row) { return amtText(v, row.kind === 'total' || row.kind === 'grand' || total); }; }
+      if (inner === 'tb') {
+        var dr = function (v, row) { return row.kind === 'total' ? amtText(v, true) : (cents(v) === 0 ? '' : amtText(v)); };
+        cols = [{ key: 'code', label: 'Code' }, { key: 'name', label: 'Name' }, { key: 'debit', label: 'Debit', align: 'right', format: dr },
+          { key: 'credit', label: 'Credit', align: 'right', format: dr }];
+        if (cmp) cols.push({ key: 'pdebit', label: pl + ' Debit', align: 'right', format: dr }, { key: 'pcredit', label: pl + ' Credit', align: 'right', format: dr });
+        if (m) {
+          items.forEach(function (x) {
+            if (x.kind === 'total') return;
+            csvRows.push({ line: x.code + ' ' + x.name, cur: plain((cents(x.debit) - cents(x.credit)) / 100), pri: cmp ? plain((cents(x.pdebit) - cents(x.pcredit)) / 100) : '' });
+          });
+          var t = items.length ? items[items.length - 1] : null;
+          if (t) {
+            csvRows.push({ line: 'Total debits', cur: plain(t.debit), pri: cmp ? plain(t.pdebit) : '' });
+            csvRows.push({ line: 'Total credits', cur: plain(t.credit), pri: cmp ? plain(t.pcredit) : '' });
+          }
+        }
+      } else {
+        cols = [{ key: 'label', label: 'Line', format: function (v, row) { return lab(row); } },
+          { key: 'cur', label: cmp ? r.label : 'Current', align: 'right', format: num() }];
+        if (cmp) cols.push({ key: 'pri', label: pl, align: 'right', format: num() });
+        items.forEach(function (x) {
+          if (x.kind === 'head') return;
+          csvRows.push({ line: lab(x), cur: plain(x.cur), pri: cmp ? plain(x.pri) : '' });
+        });
+      }
+      csvCols = [{ key: 'line', label: 'Line' }, { key: 'cur', label: 'Current' }];
+      if (cmp) csvCols.push({ key: 'pri', label: 'Prior' });
+      var fname = inner === 'ops' ? 'operations-' + slug(e && e.name) + '-' + r.from + '-' + r.to + '.csv'
+        : (inner === 'tb' ? 'trial-balance-' : 'balance-sheet-') + slug(e && e.name) + '-' + r.to + '.csv';
+      var xb = HubUI.exportBar({ columns: csvCols, filename: fname, rows: function () { return csvRows; } });
+      if (!csvRows.length) { var cb = xb.querySelector('button'); if (cb) cb.disabled = true; }  // nothing to export while loading or after an error
+      if (m && !m.empty && !error) {
+        var hf = null, last = items.length ? items[items.length - 1] : null;
+        if (inner === 'bs') hf = { label: 'Total assets', v: findItem(items, 'Total assets') };
+        else if (inner === 'ops') hf = { label: 'Net income (loss)', v: findItem(items, 'Net income (loss)') };
+        else if (last) hf = { label: 'Total debits', v: last.debit, bal: cents(last.debit) === cents(last.credit) };
+        if (hf) {
+          var hero = el('div', 'st-hero'); hero.appendChild(el('span', '', hf.label));
+          var hv = hf.v && hf.v.cur !== undefined ? hf.v.cur : hf.v;
+          var hb = el('b', '', amtText(hv, true)); if (cents(hv) < 0) hb.className = 'neg'; hero.appendChild(hb);
+          if (inner === 'tb') hero.appendChild(el('em', hf.bal ? '' : 'off', hf.bal ? 'Debits equal credits' : 'Debits and credits differ'));
+          results.appendChild(hero);
+        }
+      }
+      var stb = el('div', 'hub-toolbar'); stb.appendChild(xb); results.appendChild(stb);
+      var tbl = HubUI.table({ columns: cols, rows: loading ? [] : items, sortKey: null, error: error || null, loading: loading,
+        empty: 'No accounts yet.', emptyHint: 'Nothing was posted in this period. Pick another period or post an entry.' });
+      // a statement keeps its order: drop the kit's click-to-sort and mark row kinds and negatives
+      [].forEach.call(tbl.querySelectorAll('th'), function (th) { var n = th.cloneNode(true); n.tabIndex = -1; n.removeAttribute('aria-sort'); th.parentNode.replaceChild(n, th); });
+      var trs = tbl.querySelectorAll('tbody tr');
+      if (!loading && !error && trs.length === items.length) {
+        [].forEach.call(trs, function (tr, i) {
+          tr.className = 'st-' + items[i].kind;
+          [].forEach.call(tr.querySelectorAll('td.num'), function (td) { if (/\)$/.test(td.textContent)) td.className += ' neg'; });
+        });
+      }
+      results.appendChild(tbl);
+      if (m) m.warns.forEach(function (w) { var p = el('p', 'books-err', w); p.setAttribute('role', 'alert'); results.appendChild(p); });
+    }
+    load();
+    return box;
+  }
+
+  /* ---------- New entry (B2) ---------- */
+  /* ---------- Stress test tab (moved here from Members): the math is stress.js, the numbers can come from the books ---------- */
+  var STRESS_HTML = '<section class="card" id="stress" aria-label="Treasury stress test">' +
+    '<h2>Treasury stress test</h2>' +
+    '<p class="sub">A BTC treasury that borrows against its coins and may pay a fixed preferred dividend. Where does it break, and how often has BTC history gone there? Inputs are saved only in this browser.</p>' +
+    '<div class="row" style="margin-bottom:12px"><button type="button" id="stUseBooks" disabled>Use the books</button><span class="note" id="stBooksNote" style="margin:0">Reading the books…</span></div>' +
+    '<div class="sgrid" id="stIn">' +
+    '<label>BTC held<input id="stBtc" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Price (USD)<input id="stPrice" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Loan sized by<select id="stMode"><option value="usd">USD amount</option><option value="ltv">Target LTV %</option></select></label>' +
+    '<label><span id="stLoanLbl">Loan amount (USD)</span><input id="stLoan" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Loan interest (% / yr)<input id="stRate" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Margin-call LTV %<input id="stMc" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Liquidation LTV %<input id="stLiq" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Preferred notional (USD)<input id="stPref" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Preferred dividend (% / yr)<input id="stDiv" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '<label>Cash reserve (USD)<input id="stCash" type="number" min="0" step="any" inputmode="decimal"></label>' +
+    '</div><p class="sumline" id="stSummary"></p><div class="kv" id="stKv"></div>' +
+    '<h3>Scenarios</h3><table id="stScen"></table>' +
+    '<h3>History check (daily closes since <span id="stSinceLbl"></span>)</h3>' +
+    '<label class="stsince">Window<select id="stSince"><option value="all">All (since first date)</option><option value="2017">Since 2017</option><option value="2020">Since 2020</option></select></label>' +
+    '<table id="stHist"></table><p class="note">Research/education, not financial or investment advice.</p></section>';
+  var stressLoad = null;
+  function loadStressLib() {
+    if (window.initStress) return Promise.resolve();
+    if (!stressLoad) stressLoad = new Promise(function (res) {
+      var sc = document.createElement('script'); sc.src = 'stress.js';
+      sc.onload = res; sc.onerror = function () { console.error('stress test: could not load stress.js'); stressLoad = null; res(); };
+      document.head.appendChild(sc);
+    });
+    return stressLoad;
+  }
+  // BTC held and BTC-backed loan from the books: BTC units on digital-asset accounts, debt accounts (credit-normal, so negated)
+  function stressFromBooks(rows) {
+    var btc = 0, loan = 0, seen = false;
+    (rows || []).forEach(function (r) {
+      if (r.type === 'asset' && r.asset === 'BTC') { btc += Number(r.qty_closing) || 0; seen = true; }
+      if (r.type === 'liability' && r.subtype === 'debt') { loan += -(cents(r.closing)) / 100; seen = true; }
+    });
+    return { btc: btc, loan: Math.max(loan, 0), any: seen && (btc > 0 || loan > 0) };
+  }
+  /* ---------- Treasury tab (D1): holdings, book value vs fair value now, NAV at current prices. Read-only: no entries, no price marks. ---------- */
+  function numOrNull(x) { if (x === null || x === undefined || x === '') return null; var n = Number(x); return isFinite(n) ? n : null; }
+  function lastCloseOf(data, key) {  // same rule as home.js lastClose(): never guessed
+    var m = data && data.markets && data.markets[key];
+    var p = m && numOrNull(m.last_close);
+    if (p === null && m && m.daily && m.daily.close && m.daily.close.length) p = numOrNull(m.daily.close[m.daily.close.length - 1]);
+    return p !== null && p > 0 ? p : null;
+  }
+  function holdingPrices() {
+    var data = window.COMPASS_DATA || {}, sig = data.signal, btc = numOrNull(sig && sig.price);
+    return { BTC: btc !== null && btc > 0 ? btc : null, MSTR: lastCloseOf(data, 'MSTR'), STRC: lastCloseOf(data, 'STRC') };
+  }
+  function unitsText(u) { return Number(u).toFixed(8).replace(/\.?0+$/, ''); }
+  function signed(c) { return (c > 0 ? '+' : '') + money(c); }
+  function missingText(m) {
+    if (!m.length) return '';
+    var names = m.length === 1 ? m[0] : m.slice(0, -1).join(', ') + ' and ' + m[m.length - 1];
+    return names + (m.length === 1 ? ' has no price; NAV uses its book value.' : ' have no price; NAV uses their book values.');
+  }
+  function treasuryView() {
+    var box = el('div', 'books-view hub-scope'), id = S.entityId, c = client(), st = { loading: true, err: '', rows: null }, e = entity();
+    function load() {
+      st.loading = true; st.err = ''; draw();
+      Promise.resolve(c.rpc('account_balances', { entity: id, from_date: today(), to_date: today() })).then(function (r) {
+        if (id !== S.entityId) return;
+        if (r && r.error) throw r.error;
+        st.rows = (r && r.data) || []; st.loading = false; draw();
+      }).catch(function (x) { if (id !== S.entityId) return; st.err = msg(x); st.loading = false; draw(); });
+    }
+    function draw() {
+      clear(box);
+      if (st.loading) { box.appendChild(HubUI.skeleton({ rows: 5 })); return; }
+      if (st.err) { box.appendChild(HubUI.errorState({ message: st.err, onRetry: load })); return; }
+      var px = holdingPrices(), hs = BooksCore.holdings(st.rows, px);
+      if (!hs.length) { box.appendChild(HubUI.empty({ text: 'No holdings yet. Post an acquisition in the journal.' })); return; }
+      var nav = BooksCore.navSummary(st.rows, px);
+      var hero = el('div', 'tr-hero');
+      hero.appendChild(el('span', '', 'NAV at current prices'));
+      hero.appendChild(el('b', '', '$' + money(cents(nav.navNow))));
+      hero.appendChild(el('em', '', 'Book NAV $' + money(cents(nav.bookNav)) + ' · as of ' + today()));
+      if (nav.missing.length) hero.appendChild(el('em', 'warn', missingText(nav.missing)));
+      box.appendChild(hero);
+      var items = [], csvRows = [], tb = 0, tf = 0, tc = 0;
+      hs.forEach(function (h) {
+        var b = cents(h.carrying), has = h.fairValue !== null, f = has ? cents(h.fairValue) : null, ch = has ? cents(h.difference) : null;
+        tb += b; tf += has ? f : b; tc += has ? ch : 0;
+        items.push({ kind: 'row', asset: h.asset, account: h.code + ' ' + h.name, units: h.units, book: b, price: has ? cents(h.price) : null, fair: f, change: ch, has: has });
+        csvRows.push({ asset: h.asset, account: h.code + ' ' + h.name, units: unitsText(h.units), book: b / 100, price: has ? Number(h.price) : '', fair: has ? f / 100 : '', change: has ? ch / 100 : '' });
+      });
+      csvRows.push({ asset: 'Total', account: '', units: '', book: tb / 100, price: '', fair: tf / 100, change: tc / 100 });
+      items.push({ kind: 'total', asset: 'Total', account: '', units: null, book: tb, price: null, fair: tf, change: tc, has: true });
+      var tools = el('div', 'hub-toolbar');
+      var go = el('button', 'hub-btn', 'Open stress test'); go.type = 'button';
+      go.addEventListener('click', function () { location.hash = '#/books/stress'; });
+      tools.appendChild(go);
+      if (S.manager) {
+        var mk = el('button', 'hub-btn', 'Mark to fair value'); mk.type = 'button';
+        mk.addEventListener('click', function () { location.hash = '#/books/marks'; });
+        tools.appendChild(mk);
+      }
+      tools.appendChild(HubUI.exportBar({ filename: 'treasury-' + slug(e && e.name) + '-' + today() + '.csv', rows: function () { return csvRows; },
+        columns: [{ key: 'asset', label: 'Asset' }, { key: 'account', label: 'Account' }, { key: 'units', label: 'Units' }, { key: 'book', label: 'Book value' },
+          { key: 'price', label: 'Price' }, { key: 'fair', label: 'Fair value now' }, { key: 'change', label: 'Change since last mark' }] }));
+      box.appendChild(tools);
+      var np = function (v, row) { return row.kind === 'row' && !row.has ? 'No price' : (v === null ? '' : money(v)); };
+      var tbl = HubUI.table({ sortKey: null, rows: items, columns: [
+        { key: 'asset', label: 'Asset' }, { key: 'account', label: 'Account' },
+        { key: 'units', label: 'Units', align: 'right', format: function (v) { return v === null ? '' : unitsText(v); } },
+        { key: 'book', label: 'Book value', align: 'right', format: function (v) { return money(v); } },
+        { key: 'price', label: 'Price', align: 'right', format: np },
+        { key: 'fair', label: 'Fair value now', align: 'right', format: np },
+        { key: 'change', label: 'Change since last mark', align: 'right', format: function (v, row) { return row.kind === 'row' && !row.has ? 'No price' : signed(v); } }] });
+      [].forEach.call(tbl.querySelectorAll('th'), function (th) { var n = th.cloneNode(true); n.tabIndex = -1; n.removeAttribute('aria-sort'); th.parentNode.replaceChild(n, th); });
+      [].forEach.call(tbl.querySelectorAll('tbody tr'), function (tr, i) {
+        var it = items[i]; if (!it) return;
+        if (it.kind === 'total') tr.className = 'tr-total';
+        var last = tr.lastChild;
+        if (it.has && it.change > 0) last.className += ' up'; else if (it.has && it.change < 0) last.className += ' dn';
+      });
+      tbl.className += ' tr-table';
+      box.appendChild(tbl);
+      box.appendChild(el('p', 'books-hint', 'Book value is the account’s closing balance: cost plus every remeasurement posted so far (fair-value policy). ' +
+        'Change since last mark = fair value now − book value; it is not posted. Book NAV = assets − liabilities. ' +
+        'NAV at current prices = Book NAV + the change on assets that have a price. Totals cover the asset rows above; Book NAV also includes cash and liabilities. Lot cost is not shown here.'));
+    }
+    load();
+    return box;
+  }
+
+  /* ---------- Lots tab (D4): FIFO tax lots per asset from the journal, for the tax adviser. Read-only; posts nothing. ---------- */
+  var LOTS_NOTE = 'FIFO tax lots from the books, for the tax adviser. Contributed assets use the booked amount, not carryover basis; the adviser decides the tax treatment.';
+  function lotsView() {
+    var box = el('div', 'books-view hub-scope lt-wrap'), id = S.entityId, c = client(), e = entity();
+    var st = { loading: true, err: '', lots: null, bal: null, balErr: false, asset: 'BTC', year: String(new Date().getFullYear()), seq: 0 };
+    var LSEL = 'id,entry_date,source,reverses_entry_id,journal_lines(line_no,account_id,debit,credit,asset,quantity,memo)';
+    function load() {
+      var my = ++st.seq; st.loading = true; st.err = ''; draw();
+      // page the read: the server caps a response (about 1000 rows) and a silent cut would drop the oldest lots
+      var je = (function page(from, acc) {
+        return Promise.resolve(c.from('journal_entries').select(LSEL).eq('entity_id', id).order('id', { ascending: true }).range(from, from + 999)).then(function (r) {
+          if (!r || r.error || !Array.isArray(r.data)) return r;
+          acc = acc.concat(r.data);
+          return r.data.length < 1000 ? { data: acc, error: null } : page(from + 1000, acc);
+        });
+      })(0, []);
+      var bl = Promise.resolve(c.rpc('account_balances', { entity: id, from_date: today(), to_date: today() })).then(function (r) { return r; }, function (x) { return { error: x }; });
+      Promise.all([je, bl]).then(function (res) {
+        if (my !== st.seq || id !== S.entityId) return;
+        if (res[0] && res[0].error) throw res[0].error;
+        if (!res[0] || !Array.isArray(res[0].data)) throw new Error('The server returned no data');
+        st.lots = BooksCore.taxLots(res[0].data, S.accounts, today());
+        st.balErr = !!(res[1] && res[1].error) || !res[1] || !Array.isArray(res[1].data);
+        st.bal = st.balErr ? [] : res[1].data;
+        var keys = Object.keys(st.lots.assets);
+        if (keys.length && !st.lots.assets[st.asset]) st.asset = keys[0];
+        st.loading = false; draw();
+      }).catch(function (x) { if (my !== st.seq || id !== S.entityId) return; st.err = msg(x); st.loading = false; draw(); });
+    }
+    function section(title, csvName, cols, rows, csvRows, empty) {
+      var s = el('section', 'lt-sec'), h = el('div', 'lt-head');
+      h.appendChild(el('h3', '', title));
+      var xb = HubUI.exportBar({ columns: cols.map(function (k) { return { key: k.key, label: k.label }; }), filename: csvName, rows: function () { return csvRows; } });
+      if (!csvRows.length) { var cb = xb.querySelector('button'); if (cb) cb.disabled = true; }
+      h.appendChild(xb); s.appendChild(h);
+      if (!rows.length) s.appendChild(el('p', 'books-hint', empty));
+      else s.appendChild(HubUI.table({ sortKey: null, rows: rows, columns: cols }));
+      return s;
+    }
+    var mn = function (v) { return v === null || v === undefined ? 'Split by hand' : money(cents(v)); };
+    function draw() {
+      clear(box);
+      if (st.loading) { box.appendChild(HubUI.skeleton({ rows: 5 })); return; }
+      if (st.err) { box.appendChild(HubUI.errorState({ message: st.err, onRetry: load })); return; }
+      var assets = st.lots.assets, keys = ASSETS.filter(function (a) { return assets[a]; }).concat(Object.keys(assets).filter(function (a) { return ASSETS.indexOf(a) < 0; }));
+      if (!keys.length) { box.appendChild(HubUI.empty({ text: 'No acquisitions of this asset yet.' })); box.appendChild(el('p', 'books-hint', LOTS_NOTE)); return; }
+      var A = assets[st.asset], years = {};
+      years[new Date().getFullYear()] = 1;
+      A.disposals.forEach(function (r) { years[r.date.slice(0, 4)] = 1; });
+      var tools = el('div', 'hub-toolbar');
+      tools.appendChild(HubUI.dropdown({ label: 'Asset', value: st.asset, options: keys.map(function (k) { return { value: k, label: k }; }),
+        onChange: function (v) { st.asset = v; st.year = String(new Date().getFullYear()); draw(); } }));
+      tools.appendChild(HubUI.dropdown({ label: 'Tax year', value: st.year, options: Object.keys(years).sort().map(function (y) { return { value: y, label: y }; }),
+        onChange: function (v) { st.year = v; draw(); } }));
+      box.appendChild(tools);
+      if (A.errors.length) {
+        var ul = el('ul', 'lt-errs'); ul.setAttribute('role', 'alert');
+        A.errors.forEach(function (m) { ul.appendChild(el('li', '', m)); });
+        box.appendChild(ul);
+      }
+      var yg = { all: 0, long: 0, short: 0 };
+      A.disposals.forEach(function (r) {
+        if (r.gain === null || r.date.slice(0, 4) !== st.year) return;
+        var g = cents(r.gain); yg.all += g; yg[r.term] += g;
+      });
+      var sum = el('div', 'lt-sum');
+      [['Open units', unitsText(A.totals.openUnits), st.asset], ['Open tax cost', '$' + money(cents(A.totals.openCost)), 'FIFO cost of the lots still held'],
+        ['Realized tax gain ' + st.year, '$' + money(yg.all), 'Long ' + money(yg.long) + ' · Short ' + money(yg.short)]].forEach(function (t) {
+        var d = el('div'); d.appendChild(el('span', '', t[0])); d.appendChild(el('b', '', t[1])); d.appendChild(el('em', '', t[2])); sum.appendChild(d);
+      });
+      box.appendChild(sum);
+      var inLots = Math.round(A.totals.openUnits * 1e8), inBooks = 0;
+      (st.bal || []).forEach(function (r) { if (r.asset === st.asset) inBooks += Math.round((Number(r.qty_closing) || 0) * 1e8); });
+      var tie;
+      if (st.balErr) tie = el('p', 'lt-tie off', 'Units in lots: ' + unitsText(inLots / 1e8) + '. Units in books: could not be read.');
+      else {
+        tie = el('p', 'lt-tie' + (inLots === inBooks ? '' : ' off'), 'Units in lots: ' + unitsText(inLots / 1e8) + '. Units in books: ' + unitsText(inBooks / 1e8) + '.' + (inLots === inBooks ? '' : ' They differ; check the journal.'));
+      }
+      tie.setAttribute('data-tie', inLots === inBooks && !st.balErr ? 'ok' : 'off');
+      box.appendChild(tie);
+      var base = slug(e && e.name) + '-' + st.asset.toLowerCase() + '-' + today() + '.csv';
+      var U = function (v) { return unitsText(v); };
+      var openCols = [{ key: 'date', label: 'Acquired' }, { key: 'units', label: 'Units left', align: 'right', format: U }, { key: 'cost', label: 'Cost left', align: 'right', format: mn },
+        { key: 'days', label: 'Days held', align: 'right' }];
+      box.appendChild(section('Open lots', 'lots-open-' + base, openCols, A.open,
+        A.open.map(function (r) { return { date: r.date, units: U(r.units), cost: r.cost, days: r.days }; }), 'No open lots.'));
+      var dCols = [{ key: 'date', label: 'Sale date' }, { key: 'acquired', label: 'Acquired' }, { key: 'units', label: 'Units', align: 'right', format: U },
+        { key: 'proceeds', label: 'Proceeds', align: 'right', format: mn }, { key: 'cost', label: 'Cost', align: 'right', format: mn },
+        { key: 'gain', label: 'Gain', align: 'right', format: mn }, { key: 'term', label: 'Term' }];
+      box.appendChild(section('Disposals', 'lots-disposals-' + base, dCols, A.disposals,
+        A.disposals.map(function (r) { return { date: r.date, acquired: r.acquired, units: U(r.units), proceeds: r.proceeds === null ? '' : r.proceeds, cost: r.cost, gain: r.gain === null ? '' : r.gain, term: r.term }; }),
+        'No disposals yet.'));
+      var aCols = [{ key: 'date', label: 'Date' }, { key: 'units', label: 'Units', align: 'right', format: U }, { key: 'cost', label: 'Cost', align: 'right', format: mn }];
+      box.appendChild(section('Acquisitions', 'lots-acquisitions-' + base, aCols, A.lots,
+        A.lots.map(function (r) { return { date: r.date, units: U(r.units), cost: r.cost }; }), 'No acquisitions of this asset yet.'));
+      box.appendChild(el('p', 'books-hint', LOTS_NOTE));
+    }
+    load();
+    return box;
+  }
+
+  /* ---------- Marks tab (D2): period-end fair-value marks. Records price_marks, drafts the remeasurement entry, the manager posts it. ---------- */
+  function lastDayPrevMonth() { var n = new Date(), d = new Date(n.getFullYear(), n.getMonth(), 0); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  function defaultClose(asset, date) {  // never guessed: data.js close on the date, else the last one before it, else null
+    var data = window.COMPASS_DATA || {}, best = null;
+    if (asset === 'BTC') best = BooksCore.closeOnOrBefore(data.history && data.history.dates, data.history && data.history.price, date);
+    else { var m = data.markets && data.markets[asset]; best = BooksCore.closeOnOrBefore(m && m.daily && m.daily.dates, m && m.daily && m.daily.close, date); }
+    return best;
+  }
+  function parsePrice(t) {
+    var v = tidy(t);
+    if (!/^\d+(\.\d{1,2})?$/.test(v) && !/^\.\d{1,2}$/.test(v)) return null;
+    var n = Number(v);
+    return n > 0 ? n : null;
+  }
+  function plainMarkError(e, what) {
+    var t = msg(e);
+    if (/only managers/i.test(t)) t = 'Your account is not a manager of this entity';
+    else if (/not authenticated|jwt/i.test(t)) t = 'Your session expired. Sign in again, then retry';
+    return t.replace(/\.$/, '');
+  }
+  function marksView() {
+    var box = el('div', 'books-view hub-scope mk-wrap'), id = S.entityId, c = client(), e = entity();
+    var st = { date: lastDayPrevMonth(), loading: true, err: '', rows: null, marks: {}, px: {}, pxDate: null, memo: '', memoEdited: false,
+      busy: false, done: false, okMsg: '', errMsg: '', saved: {}, seq: 0 };
+    function dateOk() { return /^\d{4}-\d{2}-\d{2}$/.test(st.date) && st.date <= today(); }
+    function initPrices() {
+      st.px = {}; st.saved = {};
+      (st.rows || []).forEach(function (r) {
+        if (!r.asset || st.px[r.asset]) return;
+        var d = defaultClose(r.asset, st.date);
+        st.px[r.asset] = d ? { text: (Math.round(d.price * 100) / 100).toFixed(2), src: 'data.js close ' + d.date } : { text: '', src: '' };
+      });
+    }
+    function load(resetPrices) {
+      var my = ++st.seq, date = st.date;
+      st.loading = true; st.err = ''; draw();
+      if (!dateOk()) { st.loading = false; st.rows = null; draw(); return; }
+      var bal = Promise.resolve(c.rpc('account_balances', { entity: id, from_date: date, to_date: date }));
+      var mk = Promise.resolve(c.from('price_marks').select('asset,as_of,price_usd,created_at').eq('entity_id', id).eq('as_of', date)).then(function (r) { return r && !r.error ? (r.data || []) : []; }, function () { return []; });
+      Promise.all([bal, mk]).then(function (res) {
+        if (my !== st.seq || id !== S.entityId) return;
+        if (res[0] && res[0].error) throw res[0].error;
+        st.rows = (res[0] && res[0].data) || [];
+        st.marks = {}; res[1].forEach(function (m) { st.marks[m.asset] = m.price_usd; });
+        if (resetPrices !== false) initPrices();
+        st.loading = false; draw();
+      }).catch(function (x) { if (my !== st.seq || id !== S.entityId) return; st.err = msg(x); st.loading = false; draw(); });
+    }
+    function pricesMap() { var m = {}; Object.keys(st.px).forEach(function (a) { m[a] = parsePrice(st.px[a].text); }); return m; }
+    function field(label, node, cls) { var l = el('label', 'hub-field ' + (cls || '')); l.appendChild(el('span', '', label)); l.appendChild(node); return l; }
+
+    var tools = el('div', 'hub-toolbar'), dIn = el('input'); dIn.type = 'date'; dIn.name = 'period_end'; dIn.value = st.date; dIn.max = today();
+    dIn.addEventListener('change', function () {
+      if (st.busy) { dIn.value = st.date; return; }
+      st.date = dIn.value; st.done = false; st.okMsg = ''; st.errMsg = ''; st.memoEdited = false; load(true);
+    });
+    tools.appendChild(field('Period end', dIn));
+    var body = el('div', 'mk-wrap');
+    box.appendChild(tools); box.appendChild(body);
+
+    function draw() {
+      clear(body);
+      if (!dateOk()) { body.appendChild(el('p', 'books-err', st.date ? 'The period end cannot be after today.' : 'Pick the period-end date.')); return; }
+      if (st.loading) { body.appendChild(HubUI.skeleton({ rows: 4 })); return; }
+      if (st.err) { body.appendChild(HubUI.errorState({ message: st.err, onRetry: function () { load(true); } })); return; }
+      var rows = (st.rows || []).filter(function (r) { return r.type === 'asset' && r.asset && ((Number(r.qty_closing) || 0) !== 0 || cents(r.closing) !== 0); });
+      if (!rows.length) { body.appendChild(HubUI.empty({ text: 'No asset holdings on this date.' })); return; }
+      var cells = {}, tbody = el('tbody'), tfoot = el('tr', 'tr-total');
+      var tbl = el('table', 'hub-table mk-table');
+      var hr = el('tr');
+      ['Asset', 'Account', 'Units', 'Book value', 'Price', 'Fair value', 'Adjustment'].forEach(function (h, i) { var th = el('th', i >= 2 ? 'num' : '', h); hr.appendChild(th); });
+      var thead = el('thead'); thead.appendChild(hr); tbl.appendChild(thead);
+      rows.forEach(function (r) {
+        var tr = el('tr'), k = r.asset, ce = {};
+        function td(label, cls, text) { var t = el('td', cls || '', text); t.setAttribute('data-label', label); tr.appendChild(t); return t; }
+        td('Asset', '', k); td('Account', '', r.code + ' ' + r.name); td('Units', 'num', unitsText(Number(r.qty_closing) || 0)); td('Book value', 'num', money(cents(r.closing)));
+        var pt = td('Price (USD)', 'num mk-px'), inp = el('input'); inp.type = 'text'; inp.inputMode = 'decimal'; inp.name = 'price-' + k; inp.autocomplete = 'off';
+        inp.setAttribute('aria-label', k + ' price at ' + st.date); inp.value = st.px[k] ? st.px[k].text : '';
+        inp.addEventListener('input', function () {
+          st.px[k] = { text: inp.value, src: 'manual' }; st.done = false; st.okMsg = ''; st.errMsg = ''; refresh();
+        });
+        pt.appendChild(inp); ce.src = el('small'); ce.note = el('small', 'mk-note'); pt.appendChild(ce.src); pt.appendChild(ce.note);
+        ce.fair = td('Fair value', 'num'); ce.adj = td('Adjustment', 'num');
+        (cells[k] = cells[k] || []).push(ce); tbody.appendChild(tr);
+      });
+      tfoot.appendChild(el('td', '', 'Total'));
+      for (var ei = 0; ei < 5; ei++) tfoot.appendChild(el('td', 'mk-e'));
+      var tadj = el('td', 'num'); tfoot.appendChild(tadj);
+      tfoot.children[6].setAttribute('data-label', 'Net adjustment'); 
+      tbody.appendChild(tfoot); tbl.appendChild(tbody);
+      var wrap = el('div', 'hub-table-wrap'); wrap.appendChild(tbl); body.appendChild(wrap);
+
+      body.appendChild(el('h3', '', 'Draft entry'));
+      var pv = el('table', 'hub-table mk-table mk-preview'), pvh = el('tr');
+      ['Account', 'Debit', 'Credit'].forEach(function (h, i) { pvh.appendChild(el('th', i ? 'num' : '', h)); });
+      var pvhead = el('thead'); pvhead.appendChild(pvh); pv.appendChild(pvhead);
+      var pvb = el('tbody'); pv.appendChild(pvb);
+      var pvw = el('div', 'hub-table-wrap'); pvw.appendChild(pv); body.appendChild(pvw);
+      var gainMsg = el('p', 'books-err'); gainMsg.setAttribute('role', 'alert'); body.appendChild(gainMsg);
+
+      var mIn = el('input'); mIn.type = 'text'; mIn.name = 'memo'; mIn.autocomplete = 'off';
+      mIn.addEventListener('input', function () { st.memo = mIn.value; st.memoEdited = true; refresh(); });
+      body.appendChild(field('Memo', mIn, 'mk-memo'));
+      var actions = el('div', 'mk-actions'), why = el('p', 'books-why'), btn = el('button', 'hub-btn primary', 'Record marks and post');
+      btn.type = 'button';
+      var ok = el('p', 'mk-ok'); ok.setAttribute('role', 'status');
+      var perr = el('p', 'books-err'); perr.setAttribute('role', 'alert');
+      actions.appendChild(btn); actions.appendChild(why); actions.appendChild(ok); actions.appendChild(perr); body.appendChild(actions);
+      body.appendChild(el('p', 'books-hint', 'Prices come from the dashboard data (last close on or before the date) and can be edited. Posting records one price mark per asset, then one fair-value entry. Closing the period comes later (D3). A wrong mark is fixed by a reversal in the Journal.'));
+
+      var cur = null;
+      function acctLabel(aid) { var a = acctById(aid); return a ? a.code + ' ' + a.name : aid; }
+      function refresh() {
+        var pm = pricesMap(), dr = BooksCore.remeasurementDraft(st.rows, pm, S.accounts), net = 0, byA = {};
+        dr.rows.forEach(function (r) { byA[r.asset] = byA[r.asset] || []; byA[r.asset].push(r); });
+        Object.keys(cells).forEach(function (k) {
+          var p = st.px[k] || { text: '', src: '' }, txt = String(p.text).trim();
+          cells[k].forEach(function (ce, ix) {
+            var r = byA[k] && byA[k][ix];
+            if (r && r.price !== null) {
+              ce.fair.textContent = money(cents(r.fairValue)); ce.adj.textContent = signed(cents(r.adjustment)); net += cents(r.adjustment);
+              ce.adj.className = 'num' + (r.adjustment > 0 ? ' up' : r.adjustment < 0 ? ' dn' : '');
+            } else { ce.fair.textContent = '—'; ce.adj.textContent = '—'; ce.adj.className = 'num'; }
+            ce.src.textContent = txt === '' ? '' : p.src;
+            var note = '';
+            if (txt === '') note = 'Enter a price';
+            else if (parsePrice(txt) === null) { note = 'Enter a price above 0 with up to 2 decimals'; }
+            if (st.marks[k] !== undefined) note += (note ? ' · ' : '') + 'Already marked at $' + money(cents(st.marks[k])) + ' on this date';
+            ce.note.textContent = note; ce.note.className = txt !== '' && parsePrice(txt) === null ? 'mk-note mk-bad' : 'mk-note';
+          });
+        });
+        tadj.textContent = signed(net); tadj.className = 'num' + (net > 0 ? ' up' : net < 0 ? ' dn' : '');
+        clear(pvb);
+        dr.lines.forEach(function (l) {
+          var tr = el('tr'), a = el('td', '', acctLabel(l.account_id)); a.setAttribute('data-label', 'Account'); tr.appendChild(a);
+          var d = el('td', 'num', l.debit === null ? '' : money(cents(l.debit))); d.setAttribute('data-label', 'Debit'); tr.appendChild(d);
+          var cr = el('td', 'num', l.credit === null ? '' : money(cents(l.credit))); cr.setAttribute('data-label', 'Credit'); tr.appendChild(cr);
+          pvb.appendChild(tr);
+        });
+        if (dr.lines.length) {
+          var tt = el('tr', 'tr-total'); tt.appendChild(el('td', '', 'Total'));
+          tt.appendChild(el('td', 'num', money(cents(dr.totalDebits)))); tt.appendChild(el('td', 'num', money(cents(dr.totalCredits)))); pvb.appendChild(tt);
+        } else {
+          var em = el('tr'), ec = el('td', '', dr.missing.length ? 'Enter a price to see the entry.' : 'No entry needed: book value already equals fair value.'); ec.colSpan = 3; em.appendChild(ec); pvb.appendChild(em);
+        }
+        pvw.hidden = false;
+        var gm = dr.missingAccounts.map(function (code) {
+          var as = dr.rows.filter(function (r) { return r.gainCode === code; }).map(function (r) { return r.asset; }).filter(function (v, i, a) { return a.indexOf(v) === i; });
+          return 'Add account ' + code + ' before marking ' + as.join(' and ');
+        });
+        gainMsg.textContent = gm.join('. '); gainMsg.hidden = !gm.length;
+        if (!st.memoEdited) st.memo = 'Fair-value remeasurement as of ' + st.date;
+        if (mIn.value !== st.memo) mIn.value = st.memo;
+        var reason = '';
+        if (dr.missing.length) reason = 'Enter a price for ' + dr.missing.join(' and ') + '.';
+        else if (gm.length) reason = gm.join('. ') + '.';
+        else if (st.memo.trim().length > 200) reason = 'Memo can be at most 200 characters.';
+        else if (st.done) reason = '';
+        why.textContent = reason; why.hidden = !reason;
+        ok.textContent = st.okMsg; ok.hidden = !st.okMsg;
+        perr.textContent = st.errMsg; perr.hidden = !st.errMsg;
+        btn.disabled = st.busy || st.done || !!reason;
+        cur = { dr: dr, pm: pm };
+      }
+      btn.addEventListener('click', function () {
+        if (st.busy || st.done || !cur) return;
+        refresh();
+        if (btn.disabled) return;
+        st.busy = true; st.okMsg = ''; st.errMsg = ''; refresh();
+        var dr = cur.dr, date = st.date, memo = st.memo.trim(), todo = dr.rows.filter(function (r, i, all) { return r.price !== null && all.map(function (x) { return x.asset; }).indexOf(r.asset) === i; });
+        function markNext(i) {
+          if (i >= todo.length) return Promise.resolve();
+          var r = todo[i], prev = st.saved[r.asset];
+          if (prev && prev.date === date && prev.price === r.price) return markNext(i + 1);
+          var src = st.px[r.asset].src;
+          return Promise.resolve(c.rpc('record_price_mark', { entity: id, asset: r.asset, as_of: date, price_usd: r.price, source: src })).then(function (res) {
+            if (res && res.error) throw res.error;
+            st.saved[r.asset] = { date: date, price: r.price, id: res && res.data };
+            return markNext(i + 1);
+          }).catch(function (x) { x.markStep = r.asset; throw x; });
+        }
+        markNext(0).then(function () {
+          if (!dr.lines.length) return { none: true };
+          var lines = dr.lines.map(function (l) { return { account_id: l.account_id, debit: l.debit === null ? null : money(cents(l.debit)).replace(/,/g, ''), credit: l.credit === null ? null : money(cents(l.credit)).replace(/,/g, ''), memo: l.memo }; });
+          return Promise.resolve(c.rpc('post_entry', { entity: id, entry_date: date, memo: memo || null, lines: lines, source: 'fv_mark' })).then(function (res) {
+            if (res && res.error) throw res.error;
+            if (!res || !res.data) throw new Error('The server did not confirm the entry');
+            return { none: false };
+          }).catch(function (x) { x.entryStep = true; throw x; });
+        }).then(function (o) {
+          st.busy = false;
+          S.jview = null; S.sview = null; S.trview = null; S.tview = null;
+          if (id !== S.entityId) return;
+          st.done = true;
+          st.okMsg = o.none ? 'Marks recorded. Book value already equals fair value; no entry needed.' : 'Posted. Treasury and Statements now show the marked values.';
+          st.saved = {};
+          load(false);
+        }).catch(function (x) {
+          st.busy = false;
+          if (id !== S.entityId) return;
+          var what = plainMarkError(x);
+          if (x && x.entryStep && Object.keys(st.saved).length) st.errMsg = 'Marks saved; the entry was not posted: ' + what + '. Nothing else changed.';
+          else if (x && x.markStep) st.errMsg = 'Could not record the ' + x.markStep + ' mark: ' + what + '. No entry was posted.' + (Object.keys(st.saved).length ? ' Marks already saved will not be sent again.' : '');
+          else st.errMsg = 'Could not post the entry: ' + what + '. Nothing else changed.';
+          refresh();
+        });
+      });
+      refresh();
+    }
+    load(true);
+    return box;
+  }
+
+  /* ---------- Close tab (D3): month-end checklist, then close_period. Managers only. Closes are append-only: no reopen. ---------- */
+  function addDays(iso, n) { var p = iso.split('-'), d = new Date(Date.UTC(+p[0], +p[1] - 1, +p[2] + n)); return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()); }
+  function monthEnd(iso) { var p = iso.split('-'), d = new Date(Date.UTC(+p[0], +p[1], 0)); return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()); }
+  function defaultCloseDate() { var lc = lastClose(); return lc ? monthEnd(addDays(lc, 1)) : lastDayPrevMonth(); }
+  function closerName(uid) {
+    if (!uid) return 'unknown';
+    var m = (S.members || []).filter(function (x) { return x.id === uid; })[0];
+    if (m && m.name) return m.name;
+    return user && user.id === uid ? 'you' : String(uid).slice(0, 8);
+  }
+  function localStamp(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function closeView() {
+    var box = el('div', 'books-view hub-scope cl-wrap'), id = S.entityId, c = client();
+    var st = { date: '', loading: true, err: '', check: null, closes: S.closes, closesErr: '', closesLoading: S.closes === null, confirm: false, busy: false, okMsg: '', errMsg: '', seq: 0 };
+    var DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+    function field(label, node) { var l = el('label', 'hub-field'); l.appendChild(el('span', '', label)); l.appendChild(node); return l; }
+    function reason() {
+      var lc = lastClose();
+      if (!DATE_RE.test(st.date)) return 'Pick the period-end date.';
+      if (st.date > today()) return 'The period end cannot be after today.';
+      if (lc && st.date <= lc) return 'Books are already closed through ' + lc + '. Pick a later date.';
+      if (st.loading) return 'Checking the books.';
+      if (st.err) return 'The checklist could not be read.';
+      if (st.check && !st.check.ok) return 'Fix the failed items above first.';
+      return '';
+    }
+    function loadCloses2() {
+      st.closesLoading = true; st.closesErr = ''; draw();
+      return fetchCloses(id).then(function (rows) {
+        if (id !== S.entityId) return;
+        S.closes = rows; st.closes = rows; st.closesLoading = false;
+      }).catch(function (e) { if (id !== S.entityId) return; st.closesErr = msg(e); st.closesLoading = false; });
+    }
+    function load() {
+      var my = ++st.seq, date = st.date;
+      st.check = null; st.err = '';
+      if (!DATE_RE.test(date) || date > today()) { st.loading = false; draw(); return; }
+      st.loading = true; draw();
+      var bal = Promise.resolve(c.rpc('account_balances', { entity: id, from_date: date, to_date: date }));
+      var mk = Promise.resolve(c.from('price_marks').select('asset,as_of,price_usd,source,created_at').eq('entity_id', id).eq('as_of', date).order('created_at', { ascending: true }));
+      Promise.all([bal, mk]).then(function (res) {
+        if (my !== st.seq || id !== S.entityId) return;
+        if (res[0] && res[0].error) throw res[0].error;
+        if (res[1] && res[1].error) throw res[1].error;
+        if (!res[0] || !Array.isArray(res[0].data) || !res[1] || !Array.isArray(res[1].data)) throw new Error('The server returned no data');
+        st.check = BooksCore.closeChecklist(res[0].data, res[1].data, date);
+        st.loading = false; draw();
+      }).catch(function (x) { if (my !== st.seq || id !== S.entityId) return; st.err = msg(x); st.loading = false; draw(); });
+    }
+    function init() {
+      st.date = defaultCloseDate(); st.confirm = false;
+      if (S.closes === null) loadCloses2().then(function () { st.date = defaultCloseDate(); load(); });
+      else load();
+    }
+    var tools = el('div', 'hub-toolbar'), dIn = el('input'); dIn.type = 'date'; dIn.name = 'period_end'; dIn.max = today();
+    dIn.addEventListener('change', function () {
+      if (st.busy) { dIn.value = st.date; return; }
+      st.date = dIn.value; st.confirm = false; st.okMsg = ''; st.errMsg = ''; load();
+    });
+    tools.appendChild(field('Period end', dIn));
+    var body = el('div', 'cl-wrap');
+    box.appendChild(tools); box.appendChild(body);
+    function draw() {
+      clear(body);
+      if (dIn.value !== st.date) dIn.value = st.date;
+      if (st.closesLoading && !st.closes) { body.appendChild(HubUI.skeleton({ rows: 3 })); return; }
+      if (st.closesErr && !st.closes) { body.appendChild(HubUI.errorState({ message: st.closesErr, onRetry: function () { init(); } })); return; }
+      var lc = lastClose();
+      body.appendChild(el('p', 'books-hint', lc ? 'Books are closed through ' + lc + '.' : 'No periods are closed yet.'));
+      var rs = reason();
+      if (st.loading) body.appendChild(HubUI.skeleton({ rows: 3 }));
+      else if (st.err) body.appendChild(HubUI.errorState({ message: st.err, onRetry: function () { load(); } }));
+      else if (st.check) {
+        body.appendChild(el('h3', '', 'Checklist for ' + st.date));
+        var ul = el('ul', 'cl-list');
+        st.check.items.forEach(function (it) {
+          var li = el('li', 'cl-item ' + (it.pass ? 'ok' : 'bad')); li.setAttribute('data-id', it.id);
+          var m = el('span', 'cl-mark', it.pass ? '\u2713' : '\u2717'); m.setAttribute('aria-label', it.pass ? 'Passed' : 'Failed');
+          li.appendChild(m); li.appendChild(el('span', 'cl-text', it.text)); ul.appendChild(li);
+        });
+        body.appendChild(ul);
+        if (st.check.items.some(function (it) { return !it.pass && (it.id === 'marks' || it.id === 'fv'); })) {
+          var ml = el('button', 'hub-btn', 'Open Marks tab'); ml.type = 'button';
+          ml.addEventListener('click', function () { location.hash = '#/books/marks'; });
+          body.appendChild(ml);
+        }
+      }
+      var acts = el('div', 'cl-actions');
+      var btn = el('button', 'hub-btn primary', 'Close period through ' + st.date); btn.type = 'button'; btn.name = 'close';
+      btn.disabled = st.busy || !!rs || st.confirm;
+      acts.appendChild(btn);
+      if (rs) acts.appendChild(el('p', 'books-why', rs));
+      var cf = el('div', 'cl-confirm'); cf.hidden = !st.confirm;
+      cf.appendChild(el('p', '', 'Entries dated on or before ' + st.date + ' will be locked. Corrections after this are reversals dated after it.'));
+      var go2 = el('button', 'hub-btn primary', st.busy ? 'Closing…' : 'Confirm close'); go2.type = 'button'; go2.name = 'confirm'; go2.disabled = st.busy;
+      var no = el('button', 'hub-btn ghost', 'Cancel'); no.type = 'button'; no.disabled = st.busy;
+      var ra = el('div', 'books-revacts'); ra.appendChild(go2); ra.appendChild(no); cf.appendChild(ra);
+      acts.appendChild(cf);
+      var ok = el('p', 'books-ok', st.okMsg); ok.setAttribute('role', 'status'); ok.hidden = !st.okMsg; acts.appendChild(ok);
+      var er = el('p', 'books-err', st.errMsg); er.setAttribute('role', 'alert'); er.hidden = !st.errMsg; acts.appendChild(er);
+      body.appendChild(acts);
+      btn.addEventListener('click', function () { if (st.busy || reason()) return; st.confirm = true; st.okMsg = ''; st.errMsg = ''; draw(); go2.focus(); });
+      no.addEventListener('click', function () { if (st.busy) return; st.confirm = false; draw(); });
+      go2.addEventListener('click', function () {
+        if (st.busy || reason()) return;
+        st.busy = true; go2.disabled = true; no.disabled = true; go2.textContent = 'Closing…';
+        var date = st.date;
+        Promise.resolve(c.rpc('close_period', { entity: id, period_end: date })).then(function (r) {
+          if (r && r.error) throw r.error;
+          if (id !== S.entityId) return;
+          return fetchCloses(id).catch(function () { return null; }).then(function (rows) {
+            st.busy = false; st.confirm = false; st.okMsg = 'Closed through ' + date + '.';
+            if (rows) { S.closes = rows; st.closes = rows; }
+            else { S.closes = [{ period_end: date, closed_by: user && user.id, closed_at: new Date().toISOString() }].concat(S.closes || []); st.closes = S.closes; }
+            S.jview = null; S.sview = null; S.trview = null; S.tview = null; S.mview = null; S.lview = null;  // rebuilt next time they open
+            st.date = defaultCloseDate(); load(); render();
+          });
+        }).catch(function (e) {
+          if (id !== S.entityId) { st.busy = false; return; }
+          // the answer may have been lost after the server committed: look before saying nothing was locked
+          return fetchCloses(id).catch(function () { return null; }).then(function (rows) {
+          st.busy = false;
+          if (rows) { S.closes = rows; st.closes = rows; }
+          if (rows && rows.some(function (x) { return x.period_end === date; })) {
+            st.confirm = false; st.okMsg = 'Closed through ' + date + '.'; S.jview = null; S.sview = null; S.trview = null; S.tview = null; S.mview = null; S.lview = null;
+            st.date = defaultCloseDate(); load(); render(); return;
+          }
+          var t = msg(e);
+          if (/only managers/i.test(t)) t = 'Your account is not a manager of this entity';
+          else if (/not authenticated|jwt/i.test(t)) t = 'Your session expired. Sign in again, then retry';
+          st.confirm = false; st.errMsg = 'Could not close the period: ' + t.replace(/\.$/, '') + '. Nothing was locked.' + (rows ? '' : ' If you are unsure, check the closed periods below after reloading.'); draw();
+          });
+        });
+      });
+      body.appendChild(el('h3', '', 'Closed periods'));
+      var hist = S.closes || st.closes;
+      if (!hist || !hist.length) body.appendChild(HubUI.empty({ text: 'No periods closed yet.' }));
+      else body.appendChild(HubUI.table({ sortKey: 'period_end', sortDir: 'desc',
+        columns: [{ key: 'period_end', label: 'Period end' }, { key: 'closed_at', label: 'Closed at' }, { key: 'closed_by', label: 'Closed by' }],
+        rows: hist.map(function (x) { return { period_end: x.period_end, closed_at: localStamp(x.closed_at), closed_by: closerName(x.closed_by) }; }) }));
+      body.appendChild(el('p', 'books-hint', 'Closing locks the books through the period end. Closes are permanent: a correction is a reversal dated after the close. Income allocation at close comes later.'));
+    }
+    S.refreshClose = function () { if (document.body.contains(box)) draw(); };
+    init();
+    return box;
+  }
+
+  function stressView() {
+    var box = el('div', 'books-view hub-scope'), id = S.entityId, c = client();
+    box.innerHTML = STRESS_HTML;
+    var btn = box.querySelector('#stUseBooks'), note = box.querySelector('#stBooksNote'), booked = null;
+    function setNote(t, cls) { note.textContent = t; note.className = 'note' + (cls ? ' ' + cls : ''); }
+    var ready = loadStressLib();
+    var t = today();
+    Promise.resolve(c.rpc('account_balances', { entity: id, from_date: t, to_date: t })).then(function (r) {
+      if (id !== S.entityId) return;
+      if (r && r.error) throw r.error;
+      booked = stressFromBooks(r && r.data);
+      if (booked.any) {
+        btn.disabled = false;
+        setNote('Books: ' + booked.btc + ' BTC' + (booked.loan > 0 ? ', loan $' + money(cents(booked.loan)) : ', no loan') + '.');
+      } else setNote('Nothing to read yet. Post BTC to 1100 and any loan to 2100 and they prefill here, or type the numbers in.');
+    }).catch(function (e) { if (id === S.entityId) setNote('Could not read the books: ' + msg(e), 'err-line'); });
+    btn.addEventListener('click', function () {
+      if (!booked || !booked.any) return;
+      S.stressFilled = true;
+      var f = function (sel, v, ev) { var n = box.querySelector(sel); n.value = v; n.dispatchEvent(new Event(ev || 'input', { bubbles: true })); };
+      f('#stBtc', String(booked.btc));
+      if (booked.loan > 0) { f('#stMode', 'usd', 'input'); f('#stLoan', String(booked.loan)); }
+    });
+    box.stressReady = ready;
+    return box;
+  }
+  function scrubStress() {
+    if (window.clearStress) window.clearStress();
+    if (!S.stressFilled) return;
+    try {  // numbers that came from the books must not outlive the session in browser storage
+      var sv = JSON.parse(localStorage.getItem('tn.stress') || 'null');
+      if (sv && typeof sv === 'object') { delete sv.btc; delete sv.loan; localStorage.setItem('tn.stress', JSON.stringify(sv)); }
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  function today() { var d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  function blankLine() { return { account_id: '', debit: '', credit: '', member_id: '', quantity: '', memo: '', segment: 'treasury', tag: '' }; }
+  function blankForm(date) { return { date: date || today(), memo: '', basis: 'both', lines: [blankLine(), blankLine()] }; }
+  function acctById(id) { for (var i = 0; i < S.accounts.length; i++) if (S.accounts[i].id === id) return S.accounts[i]; return null; }
+  function needsMember(a) { return !!a && a.type === 'equity' && !!MEMBER_SUBS[a.subtype]; }
+  function hasAsset(a) { return !!a && a.asset !== null && a.asset !== undefined && a.asset !== ''; }
+  function decimals(v) { var m = /^-?\d*(?:\.(\d*))?$/.exec(v); return m ? (m[1] || '').length : -1; }
+  function isNum(v) { return /^-?(\d+\.?\d*|\.\d+)$/.test(v); }
+
+  function loadMembers(id, my) {
+    var c = client();
+    Promise.resolve(c.from('entity_members').select('member_id,members(display_name)').eq('entity_id', id)).then(function (r) {
+      if (my !== S.seq || id !== S.entityId) return;
+      if (r.error) throw r.error;
+      S.members = (r.data || []).map(function (m) {
+        var mm = Array.isArray(m.members) ? m.members[0] : m.members;
+        return { id: m.member_id, name: (mm && mm.display_name) || m.member_id };
+      }).sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+      if (S.refreshPanel) S.refreshPanel();
+      if (S.refreshClose) S.refreshClose();
+    }).catch(function (e) { if (my === S.seq) { S.members = []; S.membersErr = msg(e); if (S.refreshPanel) S.refreshPanel(); } });
+  }
+
+  /* ---------- period closes (D3): the banner on Journal / New entry / Statements reads these for every entity member ---------- */
+  function fetchCloses(id) {
+    return Promise.resolve(client().from('period_closes').select('period_end,closed_by,closed_at').eq('entity_id', id).order('period_end', { ascending: false })).then(function (r) {
+      if (r && r.error) throw r.error;
+      return ((r && r.data) || []).slice().sort(function (a, b) { return a.period_end < b.period_end ? 1 : a.period_end > b.period_end ? -1 : 0; });
+    });
+  }
+  function lastClose() { return S.closes && S.closes.length ? S.closes[0].period_end : null; }
+  function loadCloses(id, my) {
+    fetchCloses(id).then(function (rows) {
+      if (my !== S.seq || id !== S.entityId) return;
+      S.closes = rows;
+      if (rows.length) render();
+    }).catch(function () { /* no banner when the closes cannot be read; the server still enforces the lock */ });
+  }
+  function closedBanner() {
+    var lc = lastClose();
+    if (!lc) return null;
+    var b = el('p', 'books-banner', 'Books closed through ' + lc + '. Entries on or before that date are locked.');
+    b.setAttribute('role', 'status');
+    return b;
+  }
+
+  // lines as sent to the server (strings) and as BooksCore.validateEntry wants them
+  function buildLines(f) {
+    return f.lines.map(function (l) {
+      var a = acctById(l.account_id);
+      var q = hasAsset(a) ? String(l.quantity).trim() : '';
+      return { account_id: l.account_id || null,
+        debit: amt(l.debit), credit: amt(l.credit),
+        member_id: needsMember(a) && l.member_id ? l.member_id : null,
+        asset: hasAsset(a) ? a.asset : null, quantity: q !== '' ? q : null,
+        memo: String(l.memo).trim() || null, segment: l.segment || 'treasury', tag: String(l.tag).trim() || null };
+    });
+  }
+  function tidy(v) { return String(v).replace(/[$,\s]/g, ''); }  // "$1,000.50" is fine to type
+  function amt(v) {
+    var t = tidy(v);
+    if (t === '') return null;
+    if (!isNum(t)) return 'x' + t;  // never sent: analyse() flags it
+    if (decimals(t) > 2) return t;
+    var c = cents(t);
+    return c === 0 ? null : money(c).replace(/,/g, '');
+  }
+  // BooksCore speaks in rule language; the form speaks in actions
+  function plainError(e) {
+    var m = /^(Line \d+): account \(none\) does not exist$/.exec(e);
+    if (m) return m[1] + ': choose an account';
+    m = /^(Line \d+): needs a positive debit or credit$/.exec(e);
+    if (m) return m[1] + ': enter a debit or a credit amount';
+    if (e === 'An entry needs at least 2 lines') return 'Add at least two lines';
+    if (/^Debits .* ≠ credits /.test(e)) return e.replace('≠', 'do not equal') + ' (the entry must balance)';
+    return e;
+  }
+  function serverError(e) {
+    var t = msg(e), extra = e && (e.details || e.hint) ? ' (' + (e.details || e.hint) + ')' : '';
+    if (/only managers/i.test(t)) t = 'Your account is not a manager of this entity, so it cannot post entries';
+    else if (/period closed/i.test(t)) t = 'That date falls in a closed period. Pick a later date';
+    else if (/not authenticated|jwt/i.test(t)) t = 'Your session expired. Sign in again, then retry';
+    else if (/does not balance/i.test(t)) t = 'The server says the entry does not balance';
+    return 'Could not post the entry: ' + t.replace(/\.$/, '') + extra + '. Nothing was saved.';
+  }
+  function analyse(f) {
+    var lines = buildLines(f), dr = 0, cr = 0, errs = [];
+    f.lines.forEach(function (l) { dr += Math.max(cents(tidy(l.debit)), 0); cr += Math.max(cents(tidy(l.credit)), 0); });
+    var core = window.BooksCore ? window.BooksCore.validateEntry(lines, S.accounts) : { ok: false, errors: ['Validation is unavailable'] };
+    errs = errs.concat(core.errors.map(plainError));
+    f.lines.forEach(function (l, i) {
+      ['debit', 'credit'].forEach(function (k) {
+        var t = tidy(l[k]);
+        if (t !== '' && !isNum(t)) errs.push('Line ' + (i + 1) + ': ' + k + ' must be a plain number like 1000.10');
+      });
+    });
+    lines.forEach(function (l, i) {
+      var a = acctById(l.account_id), p = 'Line ' + (i + 1) + ': ';
+      if (hasAsset(a) && l.quantity === null) errs.push(p + 'account ' + a.code + ' ' + a.name + ' requires a ' + a.asset + ' quantity');
+      if (l.quantity !== null && (!isNum(l.quantity) || decimals(l.quantity) > 8)) errs.push(p + 'quantity must be a number with at most 8 decimals');
+      if (l.tag !== null && l.tag.length > 64) errs.push(p + 'tag can be at most 64 characters');
+    });
+    var memo = f.memo.trim();
+    if (memo.length > 200) errs.push('Memo can be at most 200 characters');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date)) errs.push('Pick a date for the entry');
+    var seen = {}; errs = errs.filter(function (e) { if (seen[e]) return false; seen[e] = 1; return true; });
+    return { lines: lines, dr: dr, cr: cr, errors: errs, ok: errs.length === 0 };
+  }
+
+  function newEntryView() {
+    var box = el('div', 'books-view');
+    if (!S.manager) { box.appendChild(el('p', 'books-note', POST_ONLY)); return box; }
+    if (!S.form) S.form = blankForm();
+    var f = S.form, id = S.entityId;
+    var form = el('form', 'books-entry'); form.noValidate = true;
+    var totals = el('p', 'books-totals'), msgs = el('ul', 'books-msgs'), why = el('p', 'books-why'), btn = el('button', 'hub-btn primary', 'Post entry');
+    btn.type = 'submit'; msgs.id = 'books-reasons';
+    var status = el('p', 'books-ok'); status.setAttribute('role', 'status');
+    var perr = el('p', 'books-err'); perr.setAttribute('role', 'alert');
+    status.textContent = S.postMsg; status.hidden = !S.postMsg;
+    perr.textContent = S.postErr; perr.hidden = !S.postErr;
+
+    function field(label, node, cls) { var l = el('label', 'hub-field ' + (cls || '')); l.appendChild(el('span', '', label)); l.appendChild(node); return l; }
+    function input(type, val, name, on, mode) {
+      var i = el('input'); i.type = type; if (mode) i.inputMode = mode; i.value = val; i.name = name; i.autocomplete = 'off';
+      i.addEventListener('input', function () { on(i.value); form.classList.add('touched'); refresh(); });
+      return i;
+    }
+    function select(opts, val, name, on, rerender) {
+      var s = el('select'); s.name = name;
+      opts.forEach(function (o) { var op = el('option', '', o.label); op.value = o.value; s.appendChild(op); });
+      s.value = val;
+      s.addEventListener('change', function () { on(s.value); if (rerender) drawLines(); refresh(); });
+      return s;
+    }
+    var head = el('div', 'books-entry-head');
+    head.appendChild(field('Date', input('date', f.date, 'date', function (v) { f.date = v; })));
+    var memoIn = input('text', f.memo, 'memo', function (v) { f.memo = v; }); memoIn.className = 'wide';
+    head.appendChild(field('Memo', memoIn, 'grow'));
+    head.appendChild(field('Basis', select(BASES.map(function (b) { return { value: b, label: b }; }), f.basis, 'basis', function (v) { f.basis = v; })));
+    form.appendChild(head);
+    var lockNote = el('p', 'books-locked'); lockNote.setAttribute('role', 'status');
+    form.appendChild(lockNote);
+
+    var linesBox = el('div', 'books-lines');
+    var acctOpts = [{ value: '', label: 'Select account' }].concat(S.accounts.filter(function (a) { return a.is_active !== false; })
+      .sort(function (a, b) { return a.code < b.code ? -1 : a.code > b.code ? 1 : 0; })
+      .map(function (a) { return { value: a.id, label: a.code + ' ' + a.name }; }));
+    var memOpts = [{ value: '', label: 'Select member' }].concat((S.members || []).map(function (m) { return { value: m.id, label: m.name }; }));
+    function drawLines() {
+      clear(linesBox);
+      f.lines.forEach(function (l, i) {
+        var a = acctById(l.account_id), row = el('div', 'books-line');
+        row.appendChild(el('span', 'books-lineno', String(i + 1)));
+        row.appendChild(field('Account', select(acctOpts, l.account_id, 'account', function (v) { l.account_id = v; }, true), 'acct'));
+        row.appendChild(field('Debit', input('text', l.debit, 'debit', function (v) { l.debit = v; }, 'decimal')));
+        row.appendChild(field('Credit', input('text', l.credit, 'credit', function (v) { l.credit = v; }, 'decimal')));
+        if (needsMember(a)) row.appendChild(field('Member', select(memOpts, l.member_id, 'member', function (v) { l.member_id = v; })));
+        if (hasAsset(a)) row.appendChild(field('Quantity (' + a.asset + ')', input('text', l.quantity, 'quantity', function (v) { l.quantity = v; })));
+        row.appendChild(field('Memo', input('text', l.memo, 'linememo', function (v) { l.memo = v; })));
+        row.appendChild(field('Segment', select(SEGMENTS.map(function (x) { return { value: x, label: x }; }), l.segment, 'segment', function (v) { l.segment = v; })));
+        row.appendChild(field('Tag', input('text', l.tag, 'tag', function (v) { l.tag = v; })));
+        var rm = el('button', 'books-rm hub-btn ghost', 'Remove'); rm.type = 'button'; rm.disabled = f.lines.length <= 2;
+        rm.setAttribute('aria-label', 'Remove line ' + (i + 1));
+        rm.addEventListener('click', function () { if (f.lines.length > 2) { f.lines.splice(i, 1); drawLines(); refresh(); } });
+        row.appendChild(rm);
+        linesBox.appendChild(row);
+      });
+    }
+    form.appendChild(linesBox);
+    var add = el('button', 'hub-btn', 'Add line'); add.type = 'button';
+    add.addEventListener('click', function () { f.lines.push(blankLine()); drawLines(); refresh(); });
+    form.appendChild(add);
+    form.appendChild(totals); form.appendChild(why); form.appendChild(msgs);
+
+    var last = null;
+    function refresh() {
+      last = analyse(f);
+      var lcd = lastClose(), locked = !!lcd && /^\d{4}-\d{2}-\d{2}$/.test(f.date) && f.date <= lcd;
+      lockNote.textContent = locked ? 'Books are closed through ' + lcd + '. Entries on or before that date are locked, so pick a later date.' : '';
+      lockNote.hidden = !locked;
+      totals.className = 'books-totals ' + (last.dr === last.cr && last.dr > 0 ? 'bal' : (last.dr || last.cr) ? 'off' : '');
+      totals.textContent = 'Debits ' + money(last.dr) + ' · Credits ' + money(last.cr) + ' · Difference ' + money(Math.abs(last.dr - last.cr));
+      clear(msgs);
+      last.errors.forEach(function (m) { msgs.appendChild(el('li', '', m)); });
+      why.hidden = msgs.hidden = last.ok;
+      why.textContent = last.errors.length === 1 ? '1 thing to fix before this can post' : last.errors.length + ' things to fix before this can post';
+      // Post stays clickable: a click on an incomplete entry shows what is missing instead of doing nothing
+      btn.disabled = S.posting;
+      btn.setAttribute('aria-describedby', 'books-reasons');
+      btn.classList.toggle('blocked', !last.ok);
+    }
+    form.appendChild(btn); form.appendChild(status); form.appendChild(perr);
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      if (S.posting) return;
+      form.classList.add('touched');
+      refresh();
+      if (!last.ok) { if (why.scrollIntoView) why.scrollIntoView({ block: 'nearest' }); return; }
+      var c = client(); if (!c) return;
+      S.posting = true; S.postMsg = ''; S.postErr = ''; btn.disabled = true; status.hidden = true; perr.hidden = true;
+      var args = { entity: id, entry_date: f.date, memo: f.memo.trim() || null, lines: last.lines, source: 'manual', basis: f.basis };
+      Promise.resolve(c.rpc('post_entry', args)).then(function (r) {
+        if (r && r.error) throw r.error;
+        if (!r || !r.data) throw new Error('The server did not confirm the entry');
+        S.posting = false;
+        if (id !== S.entityId) return;
+        S.postMsg = 'Posted entry ' + String(r && r.data || '').slice(0, 8) + '.';
+        S.newOpen = false; S.detailId = null;
+        S.form = blankForm(f.date);
+        S.jview = { entityId: S.entityId, node: journalView() };  // re-runs the journal query now
+        S.sview = null; S.tview = null; S.trview = null; S.mview = null; S.lview = null;  // statements and the stress test are rebuilt (and refetched) next time they are opened
+        render();
+      }).catch(function (e) {
+        S.posting = false;
+        if (id !== S.entityId) return;
+        S.postErr = serverError(e); perr.textContent = S.postErr; perr.hidden = false; refresh();
+      });
+    });
+    if (S.membersErr) { var me = el('p', 'books-err', S.membersErr); box.appendChild(me); }
+    drawLines(); refresh();
+    box.appendChild(form);
+    return box;
+  }
+
+  var renderedKey = null;
+  function render() {
+    if (!root || !active) return;
+    renderedKey = null;
+    clear(root);
+    var en = entity();
+    root.appendChild(HubUI.pageHeader({ title: 'Books', sub: en ? 'Journal, statements and accounts for ' + entityLabel(en) + '.' : 'Journal, statements and accounts.' }));
+    if (S.loading) { root.appendChild(HubUI.skeleton({ rows: 5 })); return; }
+    if (S.err) { root.appendChild(HubUI.errorState({ message: S.err, onRetry: function () { loadAll(); } })); root.appendChild(foot()); return; }
+    if (!S.entities.length) {
+      root.appendChild(el('p', 'books-note', 'You’re not part of any entity yet. Ask an admin to add you to one, and its books will appear here.'));
+      if (S.admin) root.appendChild(createForm());
+      root.appendChild(foot());
+      return;
+    }
+    var tab = curTab();
+    var head = el('div', 'books-head');
+    head.appendChild(HubUI.dropdown({ label: 'Entity', value: S.entityId,
+      options: S.entities.map(function (e) { return { value: e.id, label: entityLabel(e) }; }), onChange: selectEntity }));
+    if (S.admin) {
+      var ne = el('button', 'hub-btn ghost books-newent', S.entOpen ? 'Cancel' : 'New practice entity'); ne.type = 'button';
+      ne.setAttribute('aria-expanded', S.entOpen ? 'true' : 'false');
+      ne.addEventListener('click', function () { S.entOpen = !S.entOpen; S.createErr = ''; render(); });
+      head.appendChild(ne);
+    }
+    root.appendChild(head);
+    if (S.admin && S.entOpen) { var cp = el('div', 'books-panel'); cp.appendChild(createForm()); root.appendChild(cp); }
+    var t = HubUI.tabs({ active: tab, tabs: TABS.filter(function (x) { return !x.off && (!x.mgr || S.manager); }).map(function (x) { return { id: x.id, label: x.label }; }),
+      onChange: function (id) { if (!isOff(id)) location.hash = '#/books/' + id; } });
+    TABS.forEach(function (x) {
+      if (!x.off) return;
+      var b = t.querySelector('[data-id="' + x.id + '"]');
+      if (b) { b.disabled = true; b.setAttribute('aria-disabled', 'true'); }
+    });
+    root.appendChild(t);
+    if (!S.accountsReady) root.appendChild(HubUI.skeleton({ rows: 6 }));
+    else if (tab === 'journal') {
+      var bn = closedBanner(); if (bn) root.appendChild(bn);
+      // keep the built journal view (picker, results, expanded entry) across unrelated re-renders
+      if (!S.jview || S.jview.entityId !== S.entityId) S.jview = { entityId: S.entityId, node: journalView() };
+      root.appendChild(S.jview.node);
+    } else if (tab === 'statements') {
+      var bn2 = closedBanner(); if (bn2) root.appendChild(bn2);
+      if (!S.sview || S.sview.entityId !== S.entityId) S.sview = { entityId: S.entityId, node: statementsView() };
+      root.appendChild(S.sview.node);
+    } else if (tab === 'treasury') {
+      if (!S.trview || S.trview.entityId !== S.entityId) S.trview = { entityId: S.entityId, node: treasuryView() };
+      root.appendChild(S.trview.node);
+    } else if (tab === 'marks') {
+      if (!S.mview || S.mview.entityId !== S.entityId) S.mview = { entityId: S.entityId, node: marksView() };
+      root.appendChild(S.mview.node);
+    } else if (tab === 'lots') {
+      if (!S.lview || S.lview.entityId !== S.entityId) S.lview = { entityId: S.entityId, node: lotsView() };
+      root.appendChild(S.lview.node);
+    } else if (tab === 'close') {
+      if (!S.cview || S.cview.entityId !== S.entityId) S.cview = { entityId: S.entityId, node: closeView() };
+      root.appendChild(S.cview.node);
+    } else if (tab === 'stress') {
+      if (!S.tview || S.tview.entityId !== S.entityId) S.tview = { entityId: S.entityId, node: stressView(), started: false };
+      root.appendChild(S.tview.node);
+      if (!S.tview.started) { S.tview.started = true; S.tview.node.stressReady.then(function () { if (S.tview && document.body.contains(S.tview.node) && window.initStress) { try { window.initStress(window.COMPASS_DATA || {}); } catch (e) { console.error('stress test', e); } } }); }
+    } else root.appendChild(accountsView());
+    root.appendChild(foot());
+    renderedKey = tab;
+  }
+  // no tab in the URL: managers land on the Journal (entries are made there), everyone else on Statements
+  function curTab() {
+    var t = S.tab;
+    if (t === 'new') return 'journal';
+    if ((t === 'marks' || t === 'lots' || t === 'close') && S.accountsReady && !S.manager) return 'statements';  // managers only
+    if (!t) return S.manager || !S.accountsReady ? 'journal' : 'statements';
+    return t;
+  }
+  function isOff(id) { return TABS.some(function (x) { return x.id === id && x.off; }); }
+
+  /* ---------- hub hooks ---------- */
+  function setNav(on) {
+    var n = document.getElementById('booksNav');
+    if (!n) return;
+    if (on) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current');
+  }
+  function go() { location.hash = '#/books'; }
+
+  function onRoute(section) {
+    setNav(section === 'books');
+    active = section === 'books';
+    if (!active) return;
+    var rest = (window.parseRoute ? window.parseRoute(location.hash).rest : '') || '';
+    var seg = rest.split('/')[0];
+    var tab = seg === 'journal' ? 'journal' : seg === 'new' ? 'new' : seg === 'statements' ? 'statements' : seg === 'stress' ? 'stress' : seg === 'treasury' ? 'treasury' : seg === 'marks' ? 'marks' : seg === 'lots' ? 'lots' : seg === 'close' ? 'close' : seg === 'accounts' ? 'accounts' : '';
+    if (seg === 'new') S.newOpen = true;  // #/books/new (old links, Home's quick action): the Journal with the form open
+    root = root || document.getElementById('booksRoot');
+    if (!started) { started = true; S.tab = tab; loadAll(); return; }
+    if (tab !== S.tab || renderedKey === null) { S.tab = tab; render(); }
+    if (seg === 'new' && S.openPanel && document.body.contains(root)) { try { S.openPanel(true); } catch (e) { /* journal not built yet */ } }
+  }
+
+  function init() {
+    var nav = document.getElementById('booksNav');
+    if (nav) {
+      nav.addEventListener('click', go);
+      nav.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
+    }
+    window.hubOnSession(function (s) { user = s.user; });
+    window.hubOnSignOut(function () {
+      user = null; started = false; active = false; renderedKey = null;
+      scrubStress();
+      S = fresh();
+      if (root) clear(root);
+      setNav(false);
+    });
+    window.hubOnRoute(onRoute);
+  }
+  init();
+})();

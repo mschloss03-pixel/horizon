@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Horizon · Members</title>
+<link rel="icon" href="favicon.png">
+<style>body{background:#0a0e16;color:#e6eaf2;font-family:system-ui,sans-serif;padding:24px}a{color:#6aa7ff}</style>
+</head>
+<body>
+<!-- The members area moved into the hub (index.html#/members). This stub only forwards, so old links and the
+     invite / recovery / magic-link emails already sent (redirect URL .../club.html) keep working. -->
+<script>
+(function () {
+  var h = location.hash || '';
+  // auth hash (invite, recovery, magic link, expired-link error): forward unchanged so the hub's supabase-js reads it
+  var auth = /^#(.*&)?(access_token|type|error)=/.test(h);
+  location.replace('index.html' + location.search + (auth ? h : '#/members'));
+})();
+</script>
+<noscript><p><a href="index.html#/members">Continue to the Horizon members area</a></p></noscript>
+</body>
+</html>
